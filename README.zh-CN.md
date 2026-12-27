@@ -1,6 +1,6 @@
 # GitHub Muggle 0.2.0
 
-[English](README.en.md)
+[English](README.md)
 
 GitHub Muggle（GitHub 麻瓜版）是一款 Chrome 浏览器扩展，帮助不懂代码的人更轻松地探索和使用 GitHub，让更多人享受开源世界。
 
