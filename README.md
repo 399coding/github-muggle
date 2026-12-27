@@ -12,9 +12,9 @@ GitHub Muggle is a Chrome extension that helps people who do not code explore an
 
 ## Screenshots
 
-![Discover projects](01-discover-1280x800.png)
+![Discover projects](01-discover-en.png)
 
-![Alternative projects](02-alternatives-1280x800.png)
+![Alternative projects](02-alternatives-en.png)
 
 ## Chrome Web Store
 
