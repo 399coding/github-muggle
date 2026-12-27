@@ -1,6 +1,6 @@
 # GitHub Muggle 0.2.0
 
-[Chinese](README.md)
+[简体中文](README.zh-CN.md)
 
 GitHub Muggle is a Chrome extension that helps people who do not code explore and use GitHub more easily, so more people can enjoy the open-source world.
 
