@@ -1,14 +1,36 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, Compass, Search, Shuffle, Sparkles, Star } from 'lucide-react';
+import {
+  ArrowRight,
+  BookOpen,
+  Compass,
+  Cpu,
+  Film,
+  Flame,
+  FolderOpen,
+  Gamepad2,
+  Globe,
+  Music,
+  PackageCheck,
+  Search,
+  Shield,
+  Shuffle,
+  Smartphone,
+  Sparkles,
+  Star,
+  TrendingUp,
+  Wrench,
+  Zap,
+} from 'lucide-react';
 import type { LocaleCode } from '../../types';
 import { formatCompactNumber, getDict } from '../../i18n';
-import { CURATED_APPS, type CuratedApp } from '../../core/curatedData';
+import { CURATED_APPS, type CuratedApp, type CuratedCategory } from '../../core/curatedData';
 import { buildGitHubSearchUrl, buildMuggleRepoUrl, buildQuickRuleSearchQuery } from '../../core/searchHelper';
 import { translateQueryToEnglish } from '../../core/aiEngine';
 
 interface HomeMuggleViewProps {
   locale: LocaleCode;
-  onOpenHub: () => void;
+  aiConfigured?: boolean;
+  onOpenHub: (tab?: string) => void;
 }
 
 function shuffleApps(list: CuratedApp[]): CuratedApp[] {
@@ -88,24 +110,48 @@ const HomeWaterfallCard: React.FC<{ app: CuratedApp; locale: LocaleCode }> = ({ 
   );
 };
 
-export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHub }) => {
+export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, aiConfigured, onOpenHub }) => {
   const t = getDict(locale);
   const [query, setQuery] = useState('');
   const [preferReady, setPreferReady] = useState(true);
   const [searching, setSearching] = useState(false);
+  const [selectedCategory, setSelectedCategory] = useState<CuratedCategory>('all');
   const [shuffleSeed, setShuffleSeed] = useState(0);
+
+  const categories: Array<{ id: CuratedCategory; label: string; icon: React.ReactNode }> = [
+    { id: 'all', label: t.hubCatAll, icon: <Sparkles className="w-3.5 h-3.5" /> },
+    { id: 'productivity', label: t.hubCatProductivity, icon: <Wrench className="w-3.5 h-3.5" /> },
+    { id: 'ai', label: t.hubCatAI, icon: <Cpu className="w-3.5 h-3.5" /> },
+    { id: 'media', label: t.hubCatMedia, icon: <Film className="w-3.5 h-3.5" /> },
+    { id: 'music', label: t.hubCatMusic, icon: <Music className="w-3.5 h-3.5" /> },
+    { id: 'reading', label: t.hubCatReading, icon: <BookOpen className="w-3.5 h-3.5" /> },
+    { id: 'mobile', label: t.hubCatMobile, icon: <Smartphone className="w-3.5 h-3.5" /> },
+    { id: 'webtools', label: t.hubCatWebTools, icon: <Globe className="w-3.5 h-3.5" /> },
+    { id: 'privacy', label: t.hubCatPrivacy, icon: <Shield className="w-3.5 h-3.5" /> },
+    { id: 'games', label: t.hubCatGames, icon: <Gamepad2 className="w-3.5 h-3.5" /> },
+    { id: 'guides', label: t.hubCatGuides, icon: <FolderOpen className="w-3.5 h-3.5" /> },
+  ];
 
   const waterfallApps = useMemo(() => {
     void shuffleSeed;
-    return shuffleApps(CURATED_APPS).slice(0, 12);
-  }, [shuffleSeed]);
+    const pool =
+      selectedCategory === 'all'
+        ? CURATED_APPS
+        : CURATED_APPS.filter((a) => a.category === selectedCategory);
+    return shuffleApps(pool).slice(0, 12);
+  }, [shuffleSeed, selectedCategory]);
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || searching) return;
+    const clean = query.trim();
+    if (!clean || searching) return;
+    if (aiConfigured) {
+      onOpenHub(`ask:${encodeURIComponent(clean)}`);
+      return;
+    }
     setSearching(true);
     try {
-      const ruleQ = buildQuickRuleSearchQuery(query, preferReady);
+      const ruleQ = buildQuickRuleSearchQuery(clean, preferReady);
       const translated = await translateQueryToEnglish(ruleQ);
       const finalQ = translated || ruleQ;
       window.location.href = buildGitHubSearchUrl(finalQ, true);
@@ -146,9 +192,10 @@ export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHu
               <button
                 type="submit"
                 disabled={searching}
-                className="px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-sm cursor-pointer border-0 shadow-lg transition-colors shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-6 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-sm cursor-pointer border-0 shadow-lg transition-colors shrink-0"
               >
-                {searching ? t.translating : t.popupSearchBtn}
+                {aiConfigured && <Sparkles className="w-4 h-4" />}
+                <span>{searching ? t.translating : aiConfigured ? t.hubAskAiBtn : t.popupSearchBtn}</span>
               </button>
             </div>
 
@@ -165,7 +212,7 @@ export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHu
 
               <button
                 type="button"
-                onClick={onOpenHub}
+                onClick={() => onOpenHub('discover')}
                 className="inline-flex items-center gap-1.5 text-white hover:text-amber-200 font-semibold cursor-pointer bg-white/15 hover:bg-white/25 px-3.5 py-1.5 rounded-xl border-0 transition-colors"
               >
                 <Compass className="w-4 h-4" />
@@ -176,12 +223,77 @@ export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHu
         </div>
       </div>
 
-      {/* Curated Masonry Waterfall with Shuffle */}
+      {/* 4-Card Quick Rankings Entry Strip */}
+      <div className="space-y-3">
+        <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+          <TrendingUp className="w-5 h-5 text-indigo-500" />
+          <span>{t.homeQuickRankings}</span>
+        </h2>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <button
+            type="button"
+            onClick={() => onOpenHub('trending')}
+            className="text-left group p-4 rounded-2xl bg-white dark:bg-slate-800/90 hover:bg-rose-50/70 dark:hover:bg-rose-950/30 border border-slate-200/80 dark:border-slate-700/80 hover:border-rose-300 shadow-sm cursor-pointer transition-all"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-8 h-8 rounded-xl bg-rose-100 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 flex items-center justify-center shrink-0">
+                <TrendingUp className="w-4 h-4" />
+              </span>
+              <ArrowRight className="w-4 h-4 text-slate-300 group-hover:text-rose-500 group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <div className="mt-2.5 font-extrabold text-sm text-slate-900 dark:text-white">{t.hubModeTrending}</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenHub('fresh')}
+            className="text-left group p-4 rounded-2xl bg-white dark:bg-slate-800/90 hover:bg-orange-50/70 dark:hover:bg-orange-950/30 border border-slate-200/80 dark:border-slate-700/80 hover:border-orange-300 shadow-sm cursor-pointer transition-all"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-8 h-8 rounded-xl bg-orange-100 dark:bg-orange-950/70 text-orange-600 dark:text-orange-300 flex items-center justify-center shrink-0">
+                <Flame className="w-4 h-4" />
+              </span>
+              <ArrowRight className="w-4 h-4 text-slate-300 group-hover:text-orange-500 group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <div className="mt-2.5 font-extrabold text-sm text-slate-900 dark:text-white">{t.hubModeFresh}</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenHub('ready')}
+            className="text-left group p-4 rounded-2xl bg-white dark:bg-slate-800/90 hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 border border-slate-200/80 dark:border-slate-700/80 hover:border-emerald-300 shadow-sm cursor-pointer transition-all"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                <PackageCheck className="w-4 h-4" />
+              </span>
+              <ArrowRight className="w-4 h-4 text-slate-300 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <div className="mt-2.5 font-extrabold text-sm text-slate-900 dark:text-white">{t.hubModeReady}</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenHub('alternatives')}
+            className="text-left group p-4 rounded-2xl bg-white dark:bg-slate-800/90 hover:bg-amber-50/70 dark:hover:bg-amber-950/30 border border-slate-200/80 dark:border-slate-700/80 hover:border-amber-300 shadow-sm cursor-pointer transition-all"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="w-8 h-8 rounded-xl bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <Zap className="w-4 h-4" />
+              </span>
+              <ArrowRight className="w-4 h-4 text-slate-300 group-hover:text-amber-600 group-hover:translate-x-0.5 transition-all" />
+            </div>
+            <div className="mt-2.5 font-extrabold text-sm text-slate-900 dark:text-white">{t.hubModeAlternatives}</div>
+          </button>
+        </div>
+      </div>
+
+      {/* Curated Masonry Waterfall with Inline Category Filter & Shuffle */}
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <Sparkles className="w-5 h-5 text-indigo-500" />
-            <span>{t.hubModeStroll}</span>
+            <span>{t.homeQuickCategories}</span>
           </h2>
           <div className="flex items-center gap-2">
             <button
@@ -194,7 +306,7 @@ export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHu
             </button>
             <button
               type="button"
-              onClick={onOpenHub}
+              onClick={() => onOpenHub(selectedCategory === 'all' ? 'discover' : `cat:${selectedCategory}`)}
               className="inline-flex items-center gap-1 text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer bg-transparent border-0 px-2"
             >
               <span>{t.openHub}</span>
@@ -203,11 +315,43 @@ export const HomeMuggleView: React.FC<HomeMuggleViewProps> = ({ locale, onOpenHu
           </div>
         </div>
 
-        <div className="columns-1 sm:columns-2 lg:columns-3 gap-4">
-          {waterfallApps.map((app) => (
-            <HomeWaterfallCard key={`${shuffleSeed}-${app.fullName}`} app={app} locale={locale} />
+        {/* 10-Category Filter Bar */}
+        <div className="flex flex-wrap gap-1.5">
+          {categories.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setSelectedCategory(cat.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer border transition-all ${
+                selectedCategory === cat.id
+                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                  : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-300'
+              }`}
+            >
+              {cat.icon}
+              <span>{cat.label}</span>
+            </button>
           ))}
         </div>
+
+        <div className="columns-1 sm:columns-2 lg:columns-3 gap-4">
+          {waterfallApps.map((app) => (
+            <HomeWaterfallCard key={`${shuffleSeed}-${selectedCategory}-${app.fullName}`} app={app} locale={locale} />
+          ))}
+        </div>
+
+        {selectedCategory !== 'all' && (
+          <div className="flex justify-center pt-1">
+            <button
+              type="button"
+              onClick={() => onOpenHub(`cat:${selectedCategory}`)}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-xs font-bold cursor-pointer transition-colors"
+            >
+              <span>{t.homeMoreInCategory}</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

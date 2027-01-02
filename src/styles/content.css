@@ -29,3 +29,190 @@
 .muggle-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.7);
 }
+
+/* Full rich author README inside Shadow DOM */
+.muggle-readme {
+  font-size: 0.925rem;
+  line-height: 1.72;
+  color: #1e293b;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.dark .muggle-readme {
+  color: #e2e8f0;
+}
+.muggle-readme > :first-child {
+  margin-top: 0;
+}
+.muggle-readme > :last-child {
+  margin-bottom: 0;
+}
+.muggle-readme h1,
+.muggle-readme h2,
+.muggle-readme h3,
+.muggle-readme h4,
+.muggle-readme h5,
+.muggle-readme h6 {
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.35;
+  margin: 1.35rem 0 0.65rem;
+}
+.dark .muggle-readme h1,
+.dark .muggle-readme h2,
+.dark .muggle-readme h3,
+.dark .muggle-readme h4,
+.dark .muggle-readme h5,
+.dark .muggle-readme h6 {
+  color: #f8fafc;
+}
+.muggle-readme h1 {
+  font-size: 1.45rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid #e2e8f0;
+}
+.muggle-readme h2 {
+  font-size: 1.2rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid #f1f5f9;
+}
+.dark .muggle-readme h1,
+.dark .muggle-readme h2 {
+  border-bottom-color: #334155;
+}
+.muggle-readme h3 { font-size: 1.05rem; }
+.muggle-readme h4 { font-size: 0.95rem; }
+.muggle-readme p {
+  margin: 0.65rem 0;
+}
+.muggle-readme a {
+  color: #4f46e5;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dark .muggle-readme a {
+  color: #818cf8;
+}
+.muggle-readme a:hover {
+  color: #4338ca;
+}
+.muggle-readme ul,
+.muggle-readme ol {
+  margin: 0.65rem 0;
+  padding-left: 1.4rem;
+}
+.muggle-readme ul { list-style-type: disc; }
+.muggle-readme ol { list-style-type: decimal; }
+.muggle-readme li {
+  margin: 0.3rem 0;
+}
+.muggle-readme blockquote {
+  margin: 0.85rem 0;
+  padding: 0.5rem 1rem;
+  border-left: 3px solid #6366f1;
+  background: rgba(99, 102, 241, 0.06);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: #475569;
+}
+.dark .muggle-readme blockquote {
+  background: rgba(99, 102, 241, 0.14);
+  color: #cbd5e1;
+}
+.muggle-readme code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84em;
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.35rem;
+}
+.dark .muggle-readme code {
+  background: #1e293b;
+  color: #e2e8f0;
+}
+.muggle-readme pre {
+  margin: 0.85rem 0;
+  padding: 0.85rem 1rem;
+  background: #0f172a;
+  color: #f8fafc;
+  border-radius: 0.75rem;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+.muggle-readme pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+}
+.muggle-readme img,
+.muggle-readme video {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+}
+.muggle-readme p img,
+.muggle-readme a img {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0.15rem 0.15rem 0.15rem 0;
+}
+.muggle-readme hr {
+  border: 0;
+  border-top: 1px solid #e2e8f0;
+  margin: 1.25rem 0;
+}
+.dark .muggle-readme hr {
+  border-top-color: #334155;
+}
+.muggle-readme table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85rem 0;
+  display: block;
+  overflow-x: auto;
+  font-size: 0.85rem;
+}
+.muggle-readme th,
+.muggle-readme td {
+  border: 1px solid #e2e8f0;
+  padding: 0.45rem 0.7rem;
+  text-align: left;
+}
+.muggle-readme th {
+  background: #f8fafc;
+  font-weight: 700;
+}
+.dark .muggle-readme th,
+.dark .muggle-readme td {
+  border-color: #334155;
+}
+.dark .muggle-readme th {
+  background: #1e293b;
+}
+.muggle-readme details {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.65rem;
+  background: rgba(248, 250, 252, 0.7);
+}
+.dark .muggle-readme details {
+  border-color: #334155;
+  background: rgba(15, 23, 42, 0.45);
+}
+.muggle-readme summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.muggle-readme .muggle-tr-block {
+  display: block;
+  margin-bottom: 0.25rem;
+}
+.muggle-readme .muggle-orig-inline {
+  display: block;
+  font-size: 0.78em;
+  color: #94a3b8;
+  margin-top: 0.15rem;
+}

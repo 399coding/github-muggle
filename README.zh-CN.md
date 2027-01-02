@@ -1,4 +1,4 @@
-# GitHub Muggle 0.2.0
+# GitHub Muggle 0.3.0
 
 [English](README.md)
 

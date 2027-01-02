@@ -1,5 +1,6 @@
 import type { IssueItem, ReleaseInfo, SearchResultCard } from '../types';
 import { getCached, setCached } from './storage';
+import { cleanRepoDescription, isSpamOrDeprecatedRepo } from './searchHelper';
 
 interface BgResponse<T> {
   ok: boolean;
@@ -105,6 +106,9 @@ function mapRelease(raw: RawRelease): ReleaseInfo {
 }
 
 interface RawRepoMeta {
+  full_name?: string;
+  private?: boolean;
+  visibility?: string;
   description?: string;
   homepage?: string;
   stargazers_count?: number;
@@ -143,6 +147,37 @@ interface RawIssue {
   pull_request?: unknown;
 }
 
+export async function fetchLocalizedReadmeHtml(
+  owner: string,
+  repo: string,
+  filePath: string,
+  ref?: string
+): Promise<{ html: string | null; rateLimited: boolean }> {
+  const key = `readme_html_${owner}/${repo}/${ref || 'head'}/${filePath}`.toLowerCase();
+  const cached = await getCached<string>(key);
+  if (cached) return { html: cached, rateLimited: false };
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    try {
+      const resp = (await chrome.runtime.sendMessage({
+        type: 'MUGGLE_FETCH_README_DOC',
+        owner,
+        repo,
+        path: filePath,
+        ref,
+      })) as { ok?: boolean; html?: string; rateLimited?: boolean };
+      if (resp?.ok && resp.html) {
+        await setCached(key, resp.html, 1000 * 60 * 60 * 6);
+        return { html: resp.html, rateLimited: false };
+      }
+      return { html: null, rateLimited: !!resp?.rateLimited };
+    } catch {
+      return { html: null, rateLimited: false };
+    }
+  }
+  return { html: null, rateLimited: false };
+}
+
 export async function fetchTopIssuesQA(owner: string, repo: string): Promise<{
   issues: IssueItem[];
   rateLimited: boolean;
@@ -177,6 +212,7 @@ export async function fetchTopIssuesQA(owner: string, repo: string): Promise<{
 interface RawSearchResponse {
   items?: Array<{
     private?: boolean;
+    archived?: boolean;
     full_name: string;
     name: string;
     owner?: { login: string };
@@ -198,13 +234,69 @@ export async function searchGitHubRepos(query: string, page = 1): Promise<{
   const clean = query.trim();
   if (!clean) return { items: [], rateLimited: false };
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(clean)}&sort=stars&order=desc&per_page=18&page=${page}`;
-  const key = `search_${clean.toLowerCase()}_p${page}`;
+  const key = `search2_${clean.toLowerCase()}_p${page}`;
   const { data, rateLimited } = await fetchGitHubJson<RawSearchResponse>(url, key, 1000 * 60 * 20);
   if (!data?.items) return { items: [], rateLimited };
 
+  const nonPrivate = data.items.filter((r) => !r.private);
+  const cleanItems = nonPrivate.filter(
+    (r) => !isSpamOrDeprecatedRepo({ description: r.description, archived: r.archived, topics: r.topics })
+  );
+  const chosen = cleanItems.length > 0 ? cleanItems : nonPrivate;
   return {
     rateLimited: false,
-    items: data.items.filter(r => !r.private).map((r) => mapRawItem(r, false)),
+    items: chosen.map((r) => mapRawItem(r, false)),
+  };
+}
+
+export async function fetchReposByFullNames(fullNames: string[], maxCount = 4): Promise<{
+  items: SearchResultCard[];
+  rateLimited: boolean;
+}> {
+  const seen = new Set<string>();
+  const targets: Array<{ owner: string; repo: string }> = [];
+  for (const raw of fullNames) {
+    const clean = (raw || '').trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const [owner, repo] = clean.split('/');
+    targets.push({ owner, repo });
+    if (targets.length >= maxCount) break;
+  }
+  if (targets.length === 0) return { items: [], rateLimited: false };
+
+  let anyRateLimited = false;
+  const results = await Promise.all(
+    targets.map(async ({ owner, repo }) => {
+      const { meta, rateLimited } = await fetchRepoMetaEnrichment(owner, repo);
+      if (rateLimited) anyRateLimited = true;
+      if (!meta || meta.private || !meta.full_name) return null;
+      if (isSpamOrDeprecatedRepo({ description: meta.description, archived: meta.archived, topics: meta.topics })) {
+        return null;
+      }
+      const parts = meta.full_name.split('/');
+      const card: SearchResultCard = {
+        fullName: meta.full_name,
+        owner: parts[0] || owner,
+        repo: parts[1] || repo,
+        url: `https://github.com/${meta.full_name}`,
+        description: cleanRepoDescription(meta.description || '', 260),
+        stars: meta.stargazers_count || 0,
+        language: meta.language || '',
+        updatedAt: meta.pushed_at || '',
+        topics: meta.topics || [],
+        homepage: meta.homepage || '',
+        isFresh: false,
+      };
+      return card;
+    })
+  );
+
+  return {
+    items: results.filter((x): x is SearchResultCard => x !== null),
+    rateLimited: anyRateLimited,
   };
 }
 
@@ -217,6 +309,19 @@ export async function fetchLiveHotApps(): Promise<{
   const q = `pushed:>${thirtyDaysAgo} stars:>1500 topic:self-hosted`;
   return searchGitHubRepos(q);
 }
+
+export const CATEGORY_PRIMARY_TOPICS: Record<string, string[]> = {
+  productivity: ['productivity', 'note-taking', 'launcher', 'electron-app'],
+  ai: ['llm', 'ollama', 'ai', 'whisper'],
+  media: ['video', 'audio', 'image-editor', 'video-editor'],
+  music: ['music-player', 'music', 'media-player', 'spotify'],
+  reading: ['note-taking', 'ebook', 'knowledge-base', 'rss-reader'],
+  mobile: ['android-app', 'ios-app', 'flutter-app', 'android'],
+  webtools: ['web-app', 'webapp', 'self-hosted', 'pwa'],
+  privacy: ['privacy', 'self-hosted', 'password-manager', 'pdf'],
+  games: ['game', 'open-source-game', 'emulator', 'rpg'],
+  guides: ['awesome', 'awesome-list', 'tutorial', 'books'],
+};
 
 // GitHub Repository Search API does NOT support parentheses () or OR with topic: qualifiers.
 // Each category rotates across clean, valid single-topic queries so every page returns real results.
@@ -249,6 +354,34 @@ export const CATEGORY_LIVE_QUERIES: Record<string, string[]> = {
     'stars:>800 topic:media-player',
     'stars:>800 topic:music',
   ],
+  music: [
+    'stars:>800 topic:music-player',
+    'stars:>800 topic:music',
+    'stars:>800 topic:media-player',
+    'stars:>500 topic:spotify',
+    'stars:>500 topic:podcast',
+  ],
+  reading: [
+    'stars:>800 topic:note-taking',
+    'stars:>500 topic:ebook',
+    'stars:>500 topic:knowledge-base',
+    'stars:>500 topic:rss-reader',
+    'stars:>500 topic:epub',
+  ],
+  mobile: [
+    'stars:>1000 topic:android-app',
+    'stars:>1000 topic:ios-app',
+    'stars:>1000 topic:flutter-app',
+    'stars:>800 topic:android',
+    'stars:>800 topic:mobile-app',
+  ],
+  webtools: [
+    'stars:>1000 topic:web-app',
+    'stars:>1000 topic:webapp',
+    'stars:>800 topic:self-hosted',
+    'stars:>800 topic:pwa',
+    'stars:>800 topic:whiteboard',
+  ],
   privacy: [
     'stars:>800 topic:privacy',
     'stars:>800 topic:self-hosted',
@@ -271,6 +404,84 @@ export const CATEGORY_LIVE_QUERIES: Record<string, string[]> = {
     'stars:>2000 topic:roadmap',
   ],
 };
+
+export const READY_APP_QUERIES: string[] = [
+  'stars:>1000 topic:desktop-app',
+  'stars:>1000 topic:tauri',
+  'stars:>1000 topic:electron-app',
+  'stars:>800 topic:macos-app',
+  'stars:>1000 topic:android-app',
+  'stars:>800 topic:windows-app',
+];
+
+const HOT_TRENDING_TOPICS: string[] = [
+  'desktop-app',
+  'self-hosted',
+  'ai',
+  'tauri',
+  'productivity',
+  'android-app',
+];
+
+export function buildHotTrendingQuery(category = 'all', page = 1): string {
+  const since = new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString().slice(0, 10);
+  if (category === 'all') {
+    const topic = HOT_TRENDING_TOPICS[(Math.max(1, page) - 1) % HOT_TRENDING_TOPICS.length];
+    return `pushed:>${since} stars:>1000 topic:${topic}`;
+  }
+  const pool = CATEGORY_PRIMARY_TOPICS[category] || HOT_TRENDING_TOPICS;
+  const topic = pool[(Math.max(1, page) - 1) % pool.length];
+  return `pushed:>${since} stars:>300 topic:${topic}`;
+}
+
+export async function fetchHotTrendingRepos(category = 'all', page = 1): Promise<{
+  items: SearchResultCard[];
+  rateLimited: boolean;
+}> {
+  const poolLen = category === 'all' ? HOT_TRENDING_TOPICS.length : (CATEGORY_PRIMARY_TOPICS[category]?.length || HOT_TRENDING_TOPICS.length);
+  const ghPage = Math.floor((Math.max(1, page) - 1) / poolLen) + 1;
+  const q = buildHotTrendingQuery(category, page);
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=20&page=${ghPage}`;
+  const key = `hot_trending_${category}_p${page}`;
+  const { data, rateLimited } = await fetchGitHubJson<RawSearchResponse>(url, key, 1000 * 60 * 60 * 2);
+  if (!data?.items) return { items: [], rateLimited };
+
+  const all = data.items.filter((r) => !r.private).map((r) => mapRawItem(r, false));
+  const filtered = all.filter((item) => !PURE_DEV_LIB_RE.test(`${item.repo} ${item.description}`));
+  return {
+    rateLimited: false,
+    items: (filtered.length >= 8 ? filtered : all).slice(0, 16),
+  };
+}
+
+export async function fetchReadyAppsLiveRepos(category = 'all', page = 1): Promise<{
+  items: SearchResultCard[];
+  rateLimited: boolean;
+}> {
+  let q: string;
+  let ghPage: number;
+  if (category === 'all') {
+    const idx = (Math.max(1, page) - 1) % READY_APP_QUERIES.length;
+    ghPage = Math.floor((Math.max(1, page) - 1) / READY_APP_QUERIES.length) + 1;
+    q = READY_APP_QUERIES[idx];
+  } else {
+    const pool = CATEGORY_PRIMARY_TOPICS[category] || ['desktop-app'];
+    const idx = (Math.max(1, page) - 1) % pool.length;
+    ghPage = Math.floor((Math.max(1, page) - 1) / pool.length) + 1;
+    q = `stars:>400 topic:${pool[idx]} app`;
+  }
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=20&page=${ghPage}`;
+  const key = `ready_live_${category}_p${page}`;
+  const { data, rateLimited } = await fetchGitHubJson<RawSearchResponse>(url, key, 1000 * 60 * 60 * 2);
+  if (!data?.items) return { items: [], rateLimited };
+
+  const all = data.items.filter((r) => !r.private).map((r) => mapRawItem(r, false));
+  const filtered = all.filter((item) => !PURE_DEV_LIB_RE.test(`${item.repo} ${item.description}`));
+  return {
+    rateLimited: false,
+    items: (filtered.length >= 8 ? filtered : all).slice(0, 16),
+  };
+}
 
 export async function fetchCategoryLiveRepos(category: string, page = 1): Promise<{
   items: SearchResultCard[];
@@ -308,7 +519,7 @@ function mapRawItem(r: NonNullable<RawSearchResponse['items']>[number], isFresh 
     owner: r.owner?.login || r.full_name.split('/')[0],
     repo: r.name,
     url: r.html_url,
-    description: r.description || '',
+    description: cleanRepoDescription(r.description || '', 260),
     stars: r.stargazers_count || 0,
     language: r.language || '',
     updatedAt: r.pushed_at || '',
@@ -319,18 +530,24 @@ function mapRawItem(r: NonNullable<RawSearchResponse['items']>[number], isFresh 
   };
 }
 
-export function buildFreshRisingQuery(daysAgo = 30): string {
+export function buildFreshRisingQuery(daysAgo = 30, category = 'all'): string {
   const since = new Date(Date.now() - 1000 * 60 * 60 * 24 * daysAgo).toISOString().slice(0, 10);
-  return `created:>${since} stars:>120`;
+  if (category === 'all') {
+    const minStars = daysAgo <= 7 ? 50 : daysAgo <= 30 ? 120 : 400;
+    return `created:>${since} stars:>${minStars}`;
+  }
+  const minStars = daysAgo <= 7 ? 15 : daysAgo <= 30 ? 30 : 80;
+  const topic = CATEGORY_PRIMARY_TOPICS[category]?.[0] || category;
+  return `created:>${since} stars:>${minStars} topic:${topic}`;
 }
 
-export async function fetchFreshRisingRepos(page = 1): Promise<{
+export async function fetchFreshRisingRepos(page = 1, daysAgo = 30, category = 'all'): Promise<{
   items: SearchResultCard[];
   rateLimited: boolean;
 }> {
-  const q = buildFreshRisingQuery(30);
+  const q = buildFreshRisingQuery(daysAgo, category);
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=20&page=${page}`;
-  const key = `fresh_rising_p${page}`;
+  const key = `fresh_rising_${daysAgo}d_${category}_p${page}`;
   const { data, rateLimited } = await fetchGitHubJson<RawSearchResponse>(url, key, 1000 * 60 * 60 * 2);
   if (!data?.items) return { items: [], rateLimited };
 
@@ -357,6 +574,11 @@ export const SURPRISE_THEMES: string[] = [
   'stars:>800 topic:note-taking',
   'stars:>500 topic:open-source-game',
   'stars:>800 topic:macos-app',
+  'stars:>600 topic:music-player',
+  'stars:>500 topic:ebook',
+  'stars:>1000 topic:android-app',
+  'stars:>1000 topic:web-app',
+  'stars:>1000 topic:tauri',
 ];
 
 export async function fetchSurpriseBatch(batchIndex: number): Promise<{
@@ -378,13 +600,20 @@ export async function fetchSurpriseBatch(batchIndex: number): Promise<{
   };
 }
 
-export async function fetchAlternativesLiveRepos(page = 1): Promise<{
+export async function fetchAlternativesLiveRepos(page = 1, category = 'all'): Promise<{
   items: SearchResultCard[];
   rateLimited: boolean;
 }> {
-  const q = 'stars:>800 "open source alternative"';
-  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=18&page=${page}`;
-  const key = `alt_live_p${page}`;
+  let q = 'stars:>800 "open source alternative"';
+  let ghPage = page;
+  if (category !== 'all') {
+    const pool = (CATEGORY_PRIMARY_TOPICS[category] || [category]).slice(0, 2);
+    const topic = pool[(Math.max(1, page) - 1) % pool.length];
+    ghPage = Math.floor((Math.max(1, page) - 1) / pool.length) + 1;
+    q = `stars:>300 "open source alternative" topic:${topic}`;
+  }
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=18&page=${ghPage}`;
+  const key = `alt_live_${category}_p${page}`;
   const { data, rateLimited } = await fetchGitHubJson<RawSearchResponse>(url, key, 1000 * 60 * 60 * 2);
   if (!data?.items) return { items: [], rateLimited };
 

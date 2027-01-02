@@ -3,10 +3,13 @@ import {
   Bookmark,
   Compass,
   ExternalLink,
+  Flame,
   Globe,
+  PackageCheck,
   Search,
   Settings,
   Sparkles,
+  TrendingUp,
   Wand2,
   RotateCcw,
   Zap,
@@ -14,6 +17,7 @@ import {
 import type { AIStatus, AppSettings, LocaleCode } from '../types';
 import { getDict, LOCALE_LIST } from '../i18n';
 import { loadBookmarks, loadSettings, saveSettings } from '../core/storage';
+import { safeSendRuntimeMessage } from '../core/services';
 import { probeChromeAIStatus, translateQueryToEnglish } from '../core/aiEngine';
 import { buildGitHubSearchUrl, buildQuickRuleSearchQuery } from '../core/searchHelper';
 
@@ -93,10 +97,15 @@ export const Popup: React.FC = () => {
 
   const handleQuickSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || searching) return;
+    const clean = query.trim();
+    if (!clean || searching) return;
+    if (aiConfigured) {
+      openHub(`ask:${encodeURIComponent(clean)}`);
+      return;
+    }
     setSearching(true);
     try {
-      const ruleQ = buildQuickRuleSearchQuery(query, preferReady);
+      const ruleQ = buildQuickRuleSearchQuery(clean, preferReady);
       const englishQ = await translateQueryToEnglish(ruleQ);
       const url = buildGitHubSearchUrl(englishQ || ruleQ, true);
       chrome.tabs.create({ url });
@@ -107,7 +116,7 @@ export const Popup: React.FC = () => {
   };
 
   const openHub = (section?: string) => {
-    chrome.runtime.sendMessage({ type: 'MUGGLE_OPEN_HUB', tab: section });
+    safeSendRuntimeMessage({ type: 'MUGGLE_OPEN_HUB', tab: section });
     window.close();
   };
 
@@ -115,6 +124,9 @@ export const Popup: React.FC = () => {
     chrome.tabs.create({ url: 'https://github.com/trending?muggle=1' });
     window.close();
   };
+
+  const aiConfigured =
+    settings.byok.enabled && (settings.byok.provider === 'ollama' || !!settings.byok.apiKey.trim());
 
   const hasLocalChromeAI =
     aiStatus &&
@@ -238,7 +250,7 @@ export const Popup: React.FC = () => {
               disabled={searching || !query.trim()}
               className="px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs cursor-pointer border-0 shrink-0 transition-colors"
             >
-              {searching ? '...' : t.popupSearchBtn}
+              {searching ? '...' : aiConfigured ? t.hubAskAiBtn : t.popupSearchBtn}
             </button>
           </div>
 
@@ -265,48 +277,122 @@ export const Popup: React.FC = () => {
             />
           </label>
 
-          <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span className="inline-flex items-center gap-1">
-              <Zap className={`w-3.5 h-3.5 ${hasLocalChromeAI ? 'text-emerald-500' : 'text-indigo-500'}`} />
-              <span>{hasLocalChromeAI ? t.aiStatusLabel + ' · Chrome' : settings.webTranslation ? t.aiSource_free_translate : t.aiSource_local_rules}</span>
+          <button
+            type="button"
+            onClick={() => openHub('ai')}
+            className="w-full pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] bg-transparent border-x-0 border-b-0 cursor-pointer hover:opacity-85 transition-opacity"
+          >
+            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+              <Zap className={`w-3.5 h-3.5 ${aiConfigured || hasLocalChromeAI ? 'text-emerald-500' : 'text-violet-500'}`} />
+              <span>
+                {aiConfigured
+                  ? t.topBarAiReady
+                  : hasLocalChromeAI
+                  ? t.aiStatusLabel + ' · Chrome'
+                  : settings.webTranslation
+                  ? t.aiSource_free_translate
+                  : t.aiSource_local_rules}
+              </span>
             </span>
+            <span
+              className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                aiConfigured
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white'
+              }`}
+            >
+              {aiConfigured ? t.aiSwitchBtn : t.topBarAiSetup}
+            </span>
+          </button>
+        </div>
+
+        {/* QUICK RANKINGS SHORTCUTS */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-bold text-slate-500 px-0.5">{t.popupQuickRankings}</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => openHub('trending')}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs cursor-pointer border border-rose-200/70 transition-colors"
+            >
+              <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{t.hubModeTrending}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openHub('fresh')}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-orange-50 hover:bg-orange-100 text-orange-700 font-bold text-xs cursor-pointer border border-orange-200/70 transition-colors"
+            >
+              <Flame className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{t.hubModeFresh}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openHub('ready')}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs cursor-pointer border border-emerald-200/70 transition-colors"
+            >
+              <PackageCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{t.hubModeReady}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openHub('alternatives')}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs cursor-pointer border border-amber-200/80 transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+              <span className="truncate">{t.hubModeAlternatives}</span>
+            </button>
           </div>
         </div>
 
-        {/* BOTTOM 2x2 QUICK ACTION GRID */}
-        <div className="grid grid-cols-2 gap-2">
+        {/* POPULAR CATEGORIES PILLS */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-bold text-slate-500 px-0.5">{t.popupQuickCategories}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {([
+              { id: 'ai', label: t.hubCatAI },
+              { id: 'productivity', label: t.hubCatProductivity },
+              { id: 'media', label: t.hubCatMedia },
+              { id: 'music', label: t.hubCatMusic },
+              { id: 'reading', label: t.hubCatReading },
+              { id: 'webtools', label: t.hubCatWebTools },
+            ] as const).map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => openHub(`cat:${cat.id}`)}
+                className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-300 text-[11px] font-semibold cursor-pointer transition-colors"
+              >
+                {cat.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* BOTTOM 3-COLUMN UTILITY ROW */}
+        <div className="grid grid-cols-3 gap-1.5 pt-0.5">
           <button
             type="button"
             onClick={() => openHub('discover')}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs cursor-pointer border border-indigo-200/70 transition-colors"
+            className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[11px] cursor-pointer border border-indigo-200/70 transition-colors"
           >
-            <Compass className="w-4 h-4 shrink-0" />
-            <span className="truncate">{t.openHub}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => openHub('alternatives')}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs cursor-pointer border border-amber-200/80 transition-colors"
-          >
-            <Sparkles className="w-4 h-4 shrink-0 text-amber-500" />
-            <span className="truncate">{t.popupAlternativesShortcut}</span>
+            <Compass className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t.hubTabDiscover}</span>
           </button>
           <button
             type="button"
             onClick={() => openHub('bookmarks')}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer border border-slate-200 transition-colors"
+            className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-[11px] cursor-pointer border border-slate-200 transition-colors"
           >
-            <Bookmark className="w-4 h-4 shrink-0 text-indigo-500" />
-            <span className="truncate">
-              {t.popupBookmarksShortcut} ({bookmarkCount})
-            </span>
+            <Bookmark className="w-3.5 h-3.5 shrink-0 text-indigo-500" />
+            <span className="truncate">{bookmarkCount}</span>
           </button>
           <button
             type="button"
             onClick={() => openHub('settings')}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs cursor-pointer border border-slate-200 transition-colors"
+            className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-[11px] cursor-pointer border border-slate-200 transition-colors"
           >
-            <Settings className="w-4 h-4 shrink-0 text-slate-500" />
+            <Settings className="w-3.5 h-3.5 shrink-0 text-slate-500" />
             <span className="truncate">{t.hubTabSettings}</span>
           </button>
         </div>

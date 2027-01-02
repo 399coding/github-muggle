@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Compass, Globe, Languages, Moon, Sparkles, Sun, Wand2, X } from 'lucide-react';
 import type { AppSettings, DownloadMirrorId, GitHubPageKind, LocaleCode, RepoSnapshot, SearchResultCard } from '../types';
 import { getDict, LOCALE_LIST } from '../i18n';
-import { allowExternalText } from '../core/services';
+import { allowExternalText, safeSendRuntimeMessage } from '../core/services';
 import { loadSettings, saveSettings } from '../core/storage';
 import { detectGitHubPageKind, scrapeListFromDOM, scrapeRepoFromDOM } from '../core/parser';
 import { RepoMuggleView } from './components/RepoMuggleView';
@@ -59,8 +59,18 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
       loadSettings().then(setSettings);
     };
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-      chrome.storage.onChanged.addListener(onStorageChange);
-      return () => chrome.storage.onChanged.removeListener(onStorageChange);
+      try {
+        chrome.storage.onChanged.addListener(onStorageChange);
+      } catch {
+        return;
+      }
+      return () => {
+        try {
+          chrome.storage.onChanged.removeListener(onStorageChange);
+        } catch {
+          // Ignore invalidated extension context after reload
+        }
+      };
     }
   }, []);
 
@@ -135,8 +145,18 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
       return false;
     };
 
-    chrome.runtime.onMessage.addListener(handler);
-    return () => chrome.runtime.onMessage.removeListener(handler);
+    try {
+      chrome.runtime.onMessage.addListener(handler);
+    } catch {
+      return;
+    }
+    return () => {
+      try {
+        chrome.runtime.onMessage.removeListener(handler);
+      } catch {
+        // Ignore invalidated extension context after reload
+      }
+    };
   }, [active]);
 
   // Track GitHub SPA navigation (Turbo Drive / popstate)
@@ -222,10 +242,11 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
     setSettings(next);
   };
 
-  const handleOpenHub = () => {
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-      chrome.runtime.sendMessage({ type: 'MUGGLE_OPEN_HUB' });
-    }
+  const aiConfigured =
+    settings.byok.enabled && (settings.byok.provider === 'ollama' || !!settings.byok.apiKey.trim());
+
+  const handleOpenHub = (tab?: string) => {
+    safeSendRuntimeMessage({ type: 'MUGGLE_OPEN_HUB', tab });
   };
 
   // Inactive state: render an unobtrusive floating magic button (if user enabled it)
@@ -261,7 +282,7 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
-                onClick={handleOpenHub}
+                onClick={() => handleOpenHub()}
                 className="flex items-center gap-2 font-extrabold text-sm sm:text-base text-slate-900 dark:text-white cursor-pointer bg-transparent border-0 p-0"
               >
                 <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm shrink-0">
@@ -290,6 +311,21 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
                 </button>
               )}
 
+              {/* Prominent AI Entry Point */}
+              <button
+                type="button"
+                onClick={() => handleOpenHub('ai')}
+                aria-label={aiConfigured ? t.topBarAiReady : t.topBarAiSetup}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer border-0 shadow-sm transition-all ${
+                  aiConfigured
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 ring-1 ring-emerald-200 dark:ring-emerald-800'
+                    : 'bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-700 hover:to-fuchsia-700 text-white'
+                }`}
+              >
+                <Sparkles className={`w-3.5 h-3.5 ${aiConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-300'}`} />
+                <span className="hidden sm:inline">{aiConfigured ? t.topBarAiReady : t.topBarAiSetup}</span>
+              </button>
+
               {/* Language Switcher */}
               <div className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700">
                 <Globe className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
@@ -309,7 +345,7 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
               {/* Explore Hub Button */}
               <button
                 type="button"
-                onClick={handleOpenHub}
+                onClick={() => handleOpenHub()}
                 className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold cursor-pointer border border-indigo-200/70 dark:border-indigo-800/70 transition-colors"
               >
                 <Compass className="w-3.5 h-3.5" />
@@ -344,7 +380,7 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
         <div className="pb-16">
           {pageKind === 'repo' && repoSnapshot ? (
             <RepoMuggleView
-                key={[repoSnapshot.fullName,locale,settings.webTranslation].join("|")}
+                key={[repoSnapshot.fullName,locale,settings.webTranslation,settings.byok.provider,settings.byok.enabled].join("|")}
               initialSnapshot={repoSnapshot}
               locale={locale}
               bilingualMode={settings.bilingualMode}
@@ -353,6 +389,9 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
               downloadMirror={allowExternalText() ? settings.downloadMirror : 'direct'}
               customMirrorUrl={settings.customMirrorUrl}
               onChangeMirror={handleMirrorChange}
+              aiConfigured={aiConfigured}
+              autoAiSummary={settings.autoAiSummary}
+              aiProvider={settings.byok.provider}
             />
           ) : (pageKind === 'search' || pageKind === 'trending') && listItems.length > 0 ? (
             <SearchListView
@@ -363,7 +402,11 @@ export const MuggleOverlay: React.FC<MuggleOverlayProps> = ({ initialActive }) =
               translateAllSignal={translateAllSignal}
             />
           ) : (
-            <HomeMuggleView locale={locale} onOpenHub={handleOpenHub} />
+            <HomeMuggleView
+              locale={locale}
+              aiConfigured={aiConfigured}
+              onOpenHub={(tab) => handleOpenHub(tab)}
+            />
           )}
         </div>
       </div>

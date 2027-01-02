@@ -1,4 +1,4 @@
-import type { GitHubPageKind, ReadmeSection, RepoSnapshot, SearchResultCard } from '../types';
+import type { GitHubPageKind, LocaleCode, ReadmeSection, ReadmeVariant, RepoSnapshot, SearchResultCard } from '../types';
 
 const RESERVED_ROOT_SEGMENTS = new Set([
   '',
@@ -88,6 +88,7 @@ export function detectTextLanguageSimple(text: string): string {
   if (jpKana > 12) return 'ja';
   if (krHangul > 12) return 'ko';
   if (cjkHan > 20 && cjkHan >= latin * 0.18) return 'zh';
+  if (cjkHan >= 4 && jpKana === 0 && krHangul === 0 && cjkHan >= latin * 0.35) return 'zh';
   if (cyrillic > 25) return 'ru';
   return 'en';
 }
@@ -127,6 +128,57 @@ function isLikelyScreenshot(img: HTMLImageElement): boolean {
     return false;
   }
   return true;
+}
+
+const BOILERPLATE_SENTENCE_RE =
+  /\b(disclaimer|no affiliation|not affiliated|trademark|limitation of liability|provided\s+["']?as is["']?|without warranty|copyright\s*©|all rights reserved|mit license|apache license|gnu general public)\b/i;
+
+export function extractQuickSummarySnippets(sections: ReadmeSection[]): {
+  highlights: string[];
+  howToStart: string;
+} {
+  if (!sections || sections.length === 0) {
+    return { highlights: [], howToStart: '' };
+  }
+
+  const ordered = [
+    ...sections.filter((s) => s.category === 'features'),
+    ...sections.filter((s) => s.category === 'intro'),
+    ...sections.filter((s) => s.category !== 'features' && s.category !== 'intro'),
+  ];
+
+  const seen = new Set<string>();
+  const cleanHighlights: string[] = [];
+  const fallbackHighlights: string[] = [];
+
+  for (const sec of ordered) {
+    const parts = (sec.text || '')
+      .split(/[\n•]|(?<=[.!?。！？])\s+/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter((s) => s.length >= 16 && s.length <= 160);
+
+    for (const sentence of parts) {
+      const key = sentence.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (fallbackHighlights.length < 3) {
+        fallbackHighlights.push(sentence);
+      }
+      if (!BOILERPLATE_SENTENCE_RE.test(sentence) && cleanHighlights.length < 3) {
+        cleanHighlights.push(sentence);
+      }
+    }
+    if (cleanHighlights.length >= 3) break;
+  }
+
+  const installSec = sections.find((s) => s.category === 'install' || s.category === 'usage');
+  const howToStart = installSec?.text.slice(0, 220).trim() || '';
+
+  return {
+    highlights: cleanHighlights.length > 0 ? cleanHighlights : fallbackHighlights,
+    howToStart,
+  };
 }
 
 function categorizeHeading(heading: string): ReadmeSection['category'] {
@@ -214,6 +266,359 @@ function extractReadmeSections(article: Element | null): { text: string; section
   return { text: fullText, sections: sections.slice(0, 14), images };
 }
 
+const NON_README_DOC_RE = /(?:^|\/)(license|changelog|contributing|code_of_conduct|security|privacy|notice|authors)([._-].*)?\.(?:md|markdown)$/i;
+const SAFE_DOC_PATH_RE = /^[A-Za-z0-9._\-\/]+\.(?:md|markdown)$/i;
+
+const LOCALE_NATIVE_LABEL: Record<LocaleCode, string> = {
+  'zh-CN': '简体中文',
+  'zh-TW': '繁體中文',
+  en: 'English',
+  ja: '日本語',
+  ko: '한국어',
+  es: 'Español',
+};
+
+function inferReadmeLocale(filePath: string, linkText: string): LocaleCode | null {
+  const text = (linkText || '').trim();
+  const base = filePath.split('/').pop() || filePath;
+
+  if (/繁體|繁体|正體|zh[-_]?tw|zh[-_]?hk|zh[-_]?hant/i.test(text)) return 'zh-TW';
+  if (/简体|簡體|中文|汉语|漢語|zh[-_]?cn|zh[-_]?hans/i.test(text)) return 'zh-CN';
+  if (/日本語|にほんご|japanese/i.test(text)) return 'ja';
+  if (/한국어|조선말|korean/i.test(text)) return 'ko';
+  if (/español|spanish|castellano/i.test(text)) return 'es';
+  if (/^english$|\benglish\b/i.test(text)) return 'en';
+
+  if (/(?:^|[-_.\/])(zh[-_]?tw|zh[-_]?hk|zh[-_]?hant|cht|tc)(?:[-_.]|\.(?:md|markdown)$)/i.test(filePath)) return 'zh-TW';
+  if (/(?:^|[-_.\/])(zh[-_]?cn|zh[-_]?hans|zh|cn|chs|sc)(?:[-_.]|\.(?:md|markdown)$)/i.test(filePath)) return 'zh-CN';
+  if (/(?:^|[-_.\/])(ja|jp|ja[-_]?jp)(?:[-_.]|\.(?:md|markdown)$)/i.test(filePath)) return 'ja';
+  if (/(?:^|[-_.\/])(ko|kr|ko[-_]?kr)(?:[-_.]|\.(?:md|markdown)$)/i.test(filePath)) return 'ko';
+  if (/(?:^|[-_.\/])(es|es[-_]?es)(?:[-_.]|\.(?:md|markdown)$)/i.test(filePath)) return 'es';
+  if (/(?:^|[-_.\/])(en|en[-_]?us)(?:[-_.]|\.(?:md|markdown)$)/i.test(base)) return 'en';
+
+  return null;
+}
+
+function parseSameRepoDocHref(
+  rawHref: string,
+  owner: string,
+  repo: string
+): { path: string; ref?: string } | null {
+  const href = (rawHref || '').trim();
+  if (!href || href.startsWith('#') || /^(mailto:|javascript:|data:)/i.test(href)) return null;
+
+  const ownerL = owner.toLowerCase();
+  const repoL = repo.toLowerCase();
+
+  const validatePath = (p: string): string | null => {
+    let decoded = p;
+    try {
+      decoded = decodeURIComponent(p);
+    } catch {
+      return null;
+    }
+    const clean = decoded.replace(/^\.\//, '').replace(/^\/+/, '').split(/[?#]/)[0];
+    if (!clean || clean.includes('..') || clean.includes('\\')) return null;
+    if (!SAFE_DOC_PATH_RE.test(clean)) return null;
+    return clean;
+  };
+
+  if (/^https?:\/\//i.test(href)) {
+    try {
+      const u = new URL(href);
+      if (u.hostname !== 'github.com') return null;
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length < 5) return null;
+      if (parts[0].toLowerCase() !== ownerL || parts[1].toLowerCase() !== repoL) return null;
+      if (parts[2] !== 'blob' && parts[2] !== 'raw') return null;
+      const ref = decodeURIComponent(parts[3]);
+      if (!/^[\w.\/-]+$/.test(ref) || ref.includes('..')) return null;
+      const path = validatePath(parts.slice(4).join('/'));
+      return path ? { path, ref } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (href.startsWith('/')) {
+    const parts = href.split(/[?#]/)[0].split('/').filter(Boolean);
+    if (parts.length >= 5 && parts[0].toLowerCase() === ownerL && parts[1].toLowerCase() === repoL && (parts[2] === 'blob' || parts[2] === 'raw')) {
+      try {
+        const ref = decodeURIComponent(parts[3]);
+        if (!/^[\w.\/-]+$/.test(ref) || ref.includes('..')) return null;
+        const path = validatePath(parts.slice(4).join('/'));
+        return path ? { path, ref } : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // Relative repo path like ./README_zh-CN.md or docs/README.ja.md
+  const path = validatePath(href);
+  return path ? { path } : null;
+}
+
+export function detectReadmeVariants(
+  owner: string,
+  repo: string,
+  links: Array<{ href: string; text: string }>,
+  fileNames: string[]
+): ReadmeVariant[] {
+  const candidates: Array<ReadmeVariant & { hasReadmeName: boolean; depth: number }> = [];
+
+  const consider = (path: string, linkText: string, ref?: string) => {
+    const base = path.split('/').pop() || path;
+    const hasReadmeName = /readme/i.test(base);
+    if (!hasReadmeName && NON_README_DOC_RE.test(path)) return;
+
+    const locale = inferReadmeLocale(path, linkText);
+    if (!locale) return;
+    if (!hasReadmeName && !linkText.trim()) return;
+
+    const cleanLabel = linkText.replace(/\s+/g, ' ').trim();
+    const label =
+      cleanLabel && cleanLabel.length <= 20 && !/^https?:/i.test(cleanLabel) && !cleanLabel.includes('/')
+        ? cleanLabel
+        : LOCALE_NATIVE_LABEL[locale];
+
+    candidates.push({
+      locale,
+      label,
+      path,
+      ref,
+      hasReadmeName,
+      depth: path.split('/').length,
+    });
+  };
+
+  for (const link of links) {
+    const parsed = parseSameRepoDocHref(link.href, owner, repo);
+    if (!parsed) continue;
+    consider(parsed.path, link.text, parsed.ref);
+  }
+
+  for (const fname of fileNames) {
+    if (!/^readme[-_.].*\.(?:md|markdown)$/i.test(fname)) continue;
+    const clean = fname.trim();
+    if (!SAFE_DOC_PATH_RE.test(clean) || clean.includes('..')) continue;
+    consider(clean, '');
+  }
+
+  // Deduplicate by locale, preferring filenames containing "readme" and shallower paths
+  const byLocale = new Map<LocaleCode, (typeof candidates)[number]>();
+  for (const c of candidates) {
+    const prev = byLocale.get(c.locale);
+    if (!prev) {
+      byLocale.set(c.locale, c);
+      continue;
+    }
+    const better =
+      (c.hasReadmeName && !prev.hasReadmeName) ||
+      (c.hasReadmeName === prev.hasReadmeName && c.depth < prev.depth);
+    if (better) byLocale.set(c.locale, c);
+  }
+
+  return Array.from(byLocale.values()).map(({ locale, label, path, ref }) => ({
+    locale,
+    label,
+    path,
+    ...(ref ? { ref } : {}),
+  }));
+}
+
+export function parseReadmeHtmlToSections(html: string): {
+  text: string;
+  sections: ReadmeSection[];
+  images: string[];
+} {
+  if (!html || typeof DOMParser === 'undefined') {
+    return { text: '', sections: [], images: [] };
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const article = doc.querySelector('article.markdown-body') || doc.querySelector('article') || doc.body;
+  return extractReadmeSections(article);
+}
+
+const LANG_SWITCHER_LINE_RE =
+  /(?:\|\s*(?:english|简体|簡體|繁體|繁体|中文|日本語|한국어|español))|(?:(?:english|简体|簡體|繁體|繁体|中文|日本語|한국어|español)\s*\|)/i;
+const PLATFORM_ONLY_LINE_RE =
+  /^(?:macos|windows|linux|android|ios|web|desktop|release|license|version|stars|downloads|ci|build|\s|\/|\||,|·|[-–—])+$/i;
+
+export function extractLocalizedOneLiner(sections: ReadmeSection[], targetLocale: LocaleCode): string {
+  if (!sections || sections.length === 0) return '';
+
+  const ordered = [
+    ...sections.filter((s) => s.category === 'intro'),
+    ...sections.filter((s) => s.category !== 'intro'),
+  ];
+
+  const matchLocale = (sentence: string): boolean => {
+    const d = detectTextLanguageSimple(sentence);
+    if (targetLocale === 'zh-CN' || targetLocale === 'zh-TW') return /[\u4e00-\u9fff]{4,}/.test(sentence);
+    if (targetLocale === 'ja') return d === 'ja' || /[\u3040-\u30ff]{2,}/.test(sentence);
+    if (targetLocale === 'ko') return d === 'ko' || /[\uac00-\ud7af]{2,}/.test(sentence);
+    if (targetLocale === 'en') return d === 'en';
+    if (targetLocale === 'es') return d === 'en' || d === 'es';
+    return false;
+  };
+
+  let fallback = '';
+  for (const sec of ordered) {
+    const lines = (sec.text || '')
+      .split(/[\n•]|(?<=[.!?。！？])\s+/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter((s) => s.length >= 12 && s.length <= 180);
+
+    for (const s of lines) {
+      if (LANG_SWITCHER_LINE_RE.test(s)) continue;
+      if (PLATFORM_ONLY_LINE_RE.test(s)) continue;
+      if (BOILERPLATE_SENTENCE_RE.test(s)) continue;
+      if (!fallback) fallback = s;
+      if (matchLocale(s)) return s;
+    }
+  }
+  return fallback;
+}
+
+const SAFE_HTML_TAGS = new Set([
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'p', 'br', 'hr', 'div', 'span', 'section', 'article', 'blockquote',
+  'pre', 'code', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'a', 'img', 'picture', 'source',
+  'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark', 'sub', 'sup', 'kbd',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+  'details', 'summary', 'figure', 'figcaption', 'video',
+]);
+
+const DROP_HTML_SELECTOR =
+  'script, style, iframe, object, embed, form, input, button, textarea, select, link, meta, base, svg, template, noscript, a.anchor, a.octicon-link';
+
+export function sanitizeDocUrl(
+  rawUrl: string,
+  owner: string,
+  repo: string,
+  kind: 'link' | 'media'
+): string | null {
+  const url = (rawUrl || '').trim();
+  if (!url) return null;
+  if (/^(javascript:|vbscript:|data:)/i.test(url)) return null;
+
+  if (url.startsWith('#')) {
+    return kind === 'link' ? url : null;
+  }
+
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (url.startsWith('//')) {
+    try {
+      return new URL('https:' + url).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  if (url.startsWith('/')) {
+    if (url.includes('..')) return null;
+    return `https://github.com${url}`;
+  }
+
+  const clean = url.replace(/^\.\//, '');
+  if (!clean || clean.includes('..') || clean.includes('\\')) return null;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+  return kind === 'media'
+    ? `https://github.com/${safeOwner}/${safeRepo}/raw/HEAD/${clean}`
+    : `https://github.com/${safeOwner}/${safeRepo}/blob/HEAD/${clean}`;
+}
+
+export function sanitizeReadmeHtml(rawHtml: string, owner: string, repo: string): string {
+  if (!rawHtml || typeof DOMParser === 'undefined') return '';
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const root = doc.querySelector('article.markdown-body') || doc.querySelector('article') || doc.body;
+
+  for (const el of Array.from(root.querySelectorAll(DROP_HTML_SELECTOR))) {
+    el.remove();
+  }
+
+  const allElements = Array.from(root.querySelectorAll('*'));
+  for (const el of allElements) {
+    if (!el.isConnected) continue;
+    const tag = el.tagName.toLowerCase();
+
+    if (!SAFE_HTML_TAGS.has(tag)) {
+      const parent = el.parentNode;
+      if (parent) {
+        while (el.firstChild) parent.insertBefore(el.firstChild, el);
+        parent.removeChild(el);
+      }
+      continue;
+    }
+
+    const attrs = Array.from(el.attributes);
+    for (const attr of attrs) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value;
+      el.removeAttribute(attr.name);
+
+      if (tag === 'a' && name === 'href') {
+        const safe = sanitizeDocUrl(val, owner, repo, 'link');
+        if (safe) {
+          el.setAttribute('href', safe);
+          el.setAttribute('target', '_blank');
+          el.setAttribute('rel', 'noopener noreferrer');
+        }
+      } else if (tag === 'img') {
+        if (name === 'src') {
+          const safe = sanitizeDocUrl(val, owner, repo, 'media');
+          if (safe) el.setAttribute('src', safe);
+        } else if (name === 'alt' || name === 'title') {
+          el.setAttribute(name, val);
+        } else if ((name === 'width' || name === 'height') && /^\d{1,4}$/.test(val.trim())) {
+          el.setAttribute(name, val.trim());
+        }
+      } else if (tag === 'source' && name === 'src') {
+        const safe = sanitizeDocUrl(val, owner, repo, 'media');
+        if (safe) el.setAttribute('src', safe);
+      } else if ((tag === 'td' || tag === 'th') && (name === 'colspan' || name === 'rowspan') && /^\d{1,3}$/.test(val.trim())) {
+        el.setAttribute(name, val.trim());
+      } else if ((tag === 'td' || tag === 'th' || tag === 'div' || tag === 'p' || /^h[1-6]$/.test(tag)) && name === 'align' && /^(left|center|right)$/i.test(val.trim())) {
+        el.setAttribute('align', val.trim().toLowerCase());
+      } else if (tag === 'details' && name === 'open') {
+        el.setAttribute('open', '');
+      } else if (tag === 'video') {
+        if (name === 'src' || name === 'poster') {
+          const safe = sanitizeDocUrl(val, owner, repo, 'media');
+          if (safe) el.setAttribute(name, safe);
+        } else if (name === 'controls' || name === 'muted' || name === 'playsinline') {
+          el.setAttribute(name, '');
+        }
+      }
+    }
+
+    if (tag === 'img') {
+      if (!el.getAttribute('src')) {
+        el.remove();
+      } else {
+        el.setAttribute('loading', 'lazy');
+      }
+    }
+  }
+
+  return root.innerHTML;
+}
+
 export function scrapeRepoFromDOM(owner: string, repo: string): RepoSnapshot {
   const fullName = `${owner}/${repo}`;
   const url = `https://github.com/${fullName}`;
@@ -294,6 +699,14 @@ export function scrapeRepoFromDOM(owner: string, repo: string): RepoSnapshot {
     document.querySelector('#readme article.markdown-body') ||
     document.querySelector('article.markdown-body');
   const { text: readmeText, sections: readmeSections, images: galleryImages } = extractReadmeSections(readmeArticle);
+  const readmeLinks = readmeArticle
+    ? Array.from(readmeArticle.querySelectorAll('a[href]')).map((a) => ({
+        href: a.getAttribute('href') || '',
+        text: (a.textContent || '').trim(),
+      }))
+    : [];
+  const readmeVariants = detectReadmeVariants(owner, repo, readmeLinks, fileNames);
+  const readmeHtml = readmeArticle ? sanitizeReadmeHtml(readmeArticle.innerHTML, owner, repo) : '';
 
   const detectedLanguage = detectTextLanguageSimple(`${aboutDesc}\n${readmeText}`);
 
@@ -316,7 +729,9 @@ export function scrapeRepoFromDOM(owner: string, repo: string): RepoSnapshot {
     latestReleaseTag,
     latestReleaseUrl,
     readmeText,
+    readmeHtml,
     readmeSections,
+    readmeVariants,
     galleryImages,
     fileNames,
     detectedLanguage,

@@ -27,18 +27,20 @@ import type {
   DownloadMirrorId,
   DownloadPlan,
   LocaleCode,
+  ReadmeVariant,
   ReleaseInfo,
   RepoInsight,
   RepoSnapshot,
   UserEnvironment,
 } from '../../types';
-import { formatCompactNumber, formatMsg, getDict } from '../../i18n';
+import { formatCompactNumber, formatMsg, getDict, getLocaleMeta } from '../../i18n';
 import { classifyRepo } from '../../core/classifier';
 import { buildDownloadPlan } from '../../core/downloader';
-import { fetchLatestRelease, fetchRepoMetaEnrichment } from '../../core/githubApi';
+import { fetchLatestRelease, fetchLocalizedReadmeHtml, fetchRepoMetaEnrichment } from '../../core/githubApi';
 import { detectUserEnvironment } from '../../core/osDetect';
+import { extractLocalizedOneLiner, extractQuickSummarySnippets, parseReadmeHtmlToSections, sanitizeReadmeHtml } from '../../core/parser';
 import { generatePlainInsight, isSameLanguage, translateText } from '../../core/aiEngine';
-import { allowExternalText } from '../../core/services';
+import { allowExternalText, markVerifiedPublicRepo, safeSendRuntimeMessage } from '../../core/services';
 import { getLocalizedTutorialLinks } from '../../core/searchHelper';
 import { loadBookmarks, toggleBookmark } from '../../core/storage';
 import { DownloadPod } from './DownloadPod';
@@ -53,9 +55,25 @@ interface RepoMuggleViewProps {
   downloadMirror: DownloadMirrorId;
   customMirrorUrl: string;
   onChangeMirror: (mirror: DownloadMirrorId) => void;
+  aiConfigured?: boolean;
+  autoAiSummary?: boolean;
+  aiProvider?: string;
 }
 
 type RepoTab = 'overview' | 'screenshots' | 'qa' | 'tutorials' | 'source';
+
+const VISIBLE_README_LIMIT = 8;
+const README_SECTION_TRANSLATE_MAX = 2600;
+
+function pickMatchingVariant(variants: ReadmeVariant[], targetLocale: LocaleCode): ReadmeVariant | null {
+  const candidates = variants.filter((v) => v.path.toLowerCase() !== 'readme.md');
+  if (candidates.length === 0) return null;
+  const exact = candidates.find((v) => v.locale === targetLocale);
+  if (exact) return exact;
+  if (targetLocale === 'zh-TW') return candidates.find((v) => v.locale === 'zh-CN') || null;
+  if (targetLocale === 'zh-CN') return candidates.find((v) => v.locale === 'zh-TW') || null;
+  return null;
+}
 
 const TIER_STYLES: Record<
   DifficultyTier,
@@ -107,6 +125,9 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
   downloadMirror,
   customMirrorUrl,
   onChangeMirror,
+  aiConfigured = false,
+  autoAiSummary = true,
+  aiProvider = '',
 }) => {
   const t = getDict(locale);
 
@@ -124,13 +145,40 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
 
   const [insight, setInsight] = useState<RepoInsight | null>(null);
   const [quickHighlights, setQuickHighlights] = useState<string[]>([]);
+  const [quickHowToStart, setQuickHowToStart] = useState<string>('');
   const [insightLoading, setInsightLoading] = useState(false);
   const [aiDownloadPct, setAiDownloadPct] = useState<number | null>(null);
 
   const [translatedSections, setTranslatedSections] = useState<Record<string, { heading: string; text: string }>>({});
   const [translatingReadme, setTranslatingReadme] = useState(false);
-  const [noTranslation,setNoTranslation] = useState(false);
+  const [noTranslation, setNoTranslation] = useState(false);
   const [readmeTranslated, setReadmeTranslated] = useState(false);
+  const [showOriginalReadme, setShowOriginalReadme] = useState(false);
+  const [readmeProgress, setReadmeProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
+  const readmeRunIdRef = React.useRef(0);
+  const autoInsightKeyRef = React.useRef('');
+
+  const [activeOfficialVariant, setActiveOfficialVariant] = useState<ReadmeVariant | null>(null);
+  const [officialSections, setOfficialSections] = useState<RepoSnapshot['readmeSections'] | null>(null);
+  const [officialReadmeText, setOfficialReadmeText] = useState<string>('');
+  const [officialReadmeHtml, setOfficialReadmeHtml] = useState<string>('');
+  const [translatedReadmeHtml, setTranslatedReadmeHtml] = useState<string>('');
+  const [loadingOfficial, setLoadingOfficial] = useState(false);
+  const [officialAttemptedKey, setOfficialAttemptedKey] = useState('');
+  const [publicVerified, setPublicVerified] = useState(() => allowExternalText());
+  const [visibilityChecked, setVisibilityChecked] = useState(() => allowExternalText());
+  const officialRunIdRef = React.useRef(0);
+
+  const displayedSections = officialSections || snapshot.readmeSections;
+  const effectiveReadmeText = officialReadmeText || snapshot.readmeText;
+  const activeSourceHtml = officialReadmeHtml || snapshot.readmeHtml;
+  const officialMatchesLocale =
+    !!activeOfficialVariant && isSameLanguage(activeOfficialVariant.locale, locale);
+  const localizedFallbackOneLiner = useMemo(
+    () => (officialMatchesLocale ? extractLocalizedOneLiner(displayedSections, locale) : ''),
+    [officialMatchesLocale, displayedSections, locale]
+  );
+  const canUseExternal = publicVerified || allowExternalText();
 
   const [activeTab, setActiveTab] = useState<RepoTab>('overview');
   const [lightboxImg, setLightboxImg] = useState<string | null>(null);
@@ -139,15 +187,60 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
 
   // Sync snapshot on repo navigation
   useEffect(() => {
+    readmeRunIdRef.current += 1;
+    officialRunIdRef.current += 1;
     setSnapshot(initialSnapshot);
     setTranslatedDesc('');
     setInsight(null);
     setQuickHighlights([]);
+    setQuickHowToStart('');
     setTranslatedSections({});
     setReadmeTranslated(false);
+    setNoTranslation(false);
+    setShowOriginalReadme(false);
+    setReadmeProgress({ done: 0, total: 0 });
     setSameLangNotice(false);
+    setActiveOfficialVariant(null);
+    setOfficialSections(null);
+    setOfficialReadmeText('');
+    setOfficialReadmeHtml('');
+    setTranslatedReadmeHtml('');
+    setLoadingOfficial(false);
+    setOfficialAttemptedKey('');
+    const ok = allowExternalText();
+    setPublicVerified(ok);
+    setVisibilityChecked(ok);
     setActiveTab('overview');
   }, [initialSnapshot.fullName]);
+
+  // Merge late-rendered DOM scrapes for the same repo without churning snapshot reference
+  useEffect(() => {
+    if (initialSnapshot.fullName !== snapshot.fullName) return;
+    setSnapshot((prev) => {
+      const hasMoreSections = initialSnapshot.readmeSections.length > prev.readmeSections.length;
+      const hasNewReadmeText = prev.readmeText.length === 0 && initialSnapshot.readmeText.length > 0;
+      const hasBetterHtml =
+        (!prev.readmeHtml && !!initialSnapshot.readmeHtml) ||
+        initialSnapshot.readmeHtml.length > prev.readmeHtml.length;
+      const hasMoreVariants = initialSnapshot.readmeVariants.length > prev.readmeVariants.length;
+      const hasMoreImages = initialSnapshot.galleryImages.length > prev.galleryImages.length;
+      const hasMoreFiles = initialSnapshot.fileNames.length > prev.fileNames.length;
+      if (!hasMoreSections && !hasNewReadmeText && !hasBetterHtml && !hasMoreVariants && !hasMoreImages && !hasMoreFiles) {
+        return prev;
+      }
+      return {
+        ...prev,
+        readmeSections: hasMoreSections ? initialSnapshot.readmeSections : prev.readmeSections,
+        readmeText: hasNewReadmeText ? initialSnapshot.readmeText : prev.readmeText,
+        readmeHtml: hasBetterHtml ? initialSnapshot.readmeHtml : prev.readmeHtml,
+        readmeVariants: hasMoreVariants ? initialSnapshot.readmeVariants : prev.readmeVariants,
+        galleryImages: hasMoreImages ? initialSnapshot.galleryImages : prev.galleryImages,
+        fileNames: hasMoreFiles ? initialSnapshot.fileNames : prev.fileNames,
+        detectedLanguage:
+          hasMoreSections || hasNewReadmeText ? initialSnapshot.detectedLanguage : prev.detectedLanguage,
+      };
+    });
+  }, [initialSnapshot]);
 
   // Detect user OS/arch
   useEffect(() => {
@@ -174,9 +267,15 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
       setReleaseLoading(false);
     });
 
-    if (!initialSnapshot.description || initialSnapshot.stars === 0 || !initialSnapshot.lastUpdated) {
+    if (!allowExternalText() || !initialSnapshot.description || initialSnapshot.stars === 0 || !initialSnapshot.lastUpdated) {
       fetchRepoMetaEnrichment(initialSnapshot.owner, initialSnapshot.repo).then(({ meta }) => {
-        if (!active || !meta) return;
+        if (!active) return;
+        if (meta && meta.private === false && meta.full_name?.toLowerCase() === initialSnapshot.fullName.toLowerCase()) {
+          markVerifiedPublicRepo(meta.full_name);
+          setPublicVerified(true);
+        }
+        setVisibilityChecked(true);
+        if (!meta) return;
         setSnapshot((prev) => ({
           ...prev,
           description: prev.description || meta.description || '',
@@ -191,6 +290,9 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
           avatarUrl: meta.owner?.avatar_url || prev.avatarUrl,
         }));
       });
+    } else {
+      setPublicVerified(true);
+      setVisibilityChecked(true);
     }
 
     return () => {
@@ -198,64 +300,376 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
     };
   }, [initialSnapshot.owner, initialSnapshot.repo]);
 
-  // Auto-translate short project description + instant local highlights with zero extra clicks
+  // Load an author-provided official localized README (returns true on success)
+  const loadOfficialVariant = async (variant: ReadmeVariant | null): Promise<boolean> => {
+    const runId = ++officialRunIdRef.current;
+    readmeRunIdRef.current += 1;
+    setTranslatingReadme(false);
+
+    if (!variant) {
+      setActiveOfficialVariant(null);
+      setOfficialSections(null);
+      setOfficialReadmeText('');
+      setOfficialReadmeHtml('');
+      setTranslatedReadmeHtml('');
+      setLoadingOfficial(false);
+      setTranslatedSections({});
+      setReadmeTranslated(false);
+      setShowOriginalReadme(false);
+      setNoTranslation(false);
+      return false;
+    }
+
+    setLoadingOfficial(true);
+    try {
+      const { html } = await fetchLocalizedReadmeHtml(
+        snapshot.owner,
+        snapshot.repo,
+        variant.path,
+        variant.ref
+      );
+      if (officialRunIdRef.current !== runId) return false;
+      if (!html) return false;
+
+      const parsed = parseReadmeHtmlToSections(html);
+      const safeHtml = sanitizeReadmeHtml(html, snapshot.owner, snapshot.repo);
+      if (parsed.sections.length === 0 && !safeHtml) return false;
+
+      setActiveOfficialVariant(variant);
+      setOfficialSections(parsed.sections);
+      setOfficialReadmeText(parsed.text);
+      setOfficialReadmeHtml(safeHtml);
+      setTranslatedReadmeHtml('');
+      setTranslatedSections({});
+      setReadmeTranslated(false);
+      setShowOriginalReadme(false);
+      setNoTranslation(false);
+      return true;
+    } finally {
+      if (officialRunIdRef.current === runId) {
+        setLoadingOfficial(false);
+      }
+    }
+  };
+
+  // Auto-detect & load official localized README matching user's locale before falling back to machine translation
   useEffect(() => {
-    let active = true;
-    if (!snapshot.description && snapshot.readmeSections.length === 0) return;
-    setTranslatedDesc('');
-    setQuickHighlights([]);
-    setSameLangNotice(false);
-
-    const featureSec =
-      snapshot.readmeSections.find((s) => s.category === 'features') ||
-      snapshot.readmeSections.find((s) => s.category === 'intro') ||
-      snapshot.readmeSections[0];
-    const localSentences = (featureSec?.text || '')
-      .split(/[\n•]|(?<=[.!?。！？])\s+/)
-      .map((s) => s.replace(/^[-*]\s*/, '').trim())
-      .filter((s) => s.length >= 16 && s.length <= 160)
-      .slice(0, 3);
-
+    const key = `${snapshot.fullName}|${locale}`;
     if (isSameLanguage(snapshot.detectedLanguage, locale)) {
-      setSameLangNotice(true);
-      setQuickHighlights(localSentences);
+      setOfficialAttemptedKey(key);
+      return;
+    }
+    const matched = pickMatchingVariant(snapshot.readmeVariants, locale);
+    if (!matched) {
+      setOfficialAttemptedKey(key);
       return;
     }
 
-    if (snapshot.description) {
+    let cancelled = false;
+    const myRunId = officialRunIdRef.current + 1;
+    void loadOfficialVariant(matched).finally(() => {
+      if (!cancelled && officialRunIdRef.current === myRunId) {
+        setOfficialAttemptedKey(key);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.fullName, snapshot.readmeVariants, snapshot.detectedLanguage, locale]);
+
+  // Auto-translate short project description + instant local highlights & howToStart with zero extra clicks
+  useEffect(() => {
+    let active = true;
+    if (!snapshot.description && displayedSections.length === 0) return;
+    setTranslatedDesc('');
+    setQuickHighlights([]);
+    setQuickHowToStart('');
+    setSameLangNotice(false);
+
+    const { highlights: localSentences, howToStart: rawHowTo } = extractQuickSummarySnippets(
+      displayedSections
+    );
+
+    const defaultIsSameLang = isSameLanguage(snapshot.detectedLanguage, locale);
+    if (defaultIsSameLang) {
+      setSameLangNotice(true);
+    }
+
+    if (officialMatchesLocale) {
+      setQuickHighlights(localSentences);
+      setQuickHowToStart(rawHowTo);
+    } else if (defaultIsSameLang) {
+      setQuickHighlights(localSentences);
+      setQuickHowToStart(rawHowTo);
+      return;
+    } else {
+      if (localSentences.length > 0) {
+        translateText(localSentences.join('\n'), locale).then((res) => {
+          if (!active) return;
+          const lines = res.translated
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 3);
+          if (lines.length > 0) setQuickHighlights(lines);
+        });
+      }
+
+      if (rawHowTo) {
+        translateText(rawHowTo, locale).then((res) => {
+          if (!active) return;
+          setQuickHowToStart(res.translated || rawHowTo);
+        });
+      }
+    }
+
+    if (snapshot.description && !defaultIsSameLang && visibilityChecked) {
       translateText(snapshot.description, locale).then((res) => {
         if (!active) return;
         if (res.skippedSameLang) {
           setSameLangNotice(true);
-        } else {
+        } else if (res.source !== 'local-rules') {
           setTranslatedDesc(res.translated);
           setDescSource(res.source);
         }
       });
     }
 
-    if (localSentences.length > 0) {
-      translateText(localSentences.join('\n'), locale).then((res) => {
-        if (!active) return;
-        const lines = res.translated
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .slice(0, 3);
-        if (lines.length > 0) setQuickHighlights(lines);
-      });
-    }
-
     return () => {
       active = false;
     };
-  }, [snapshot.description, snapshot.detectedLanguage, snapshot.readmeSections, locale]);
+  }, [snapshot.description, snapshot.detectedLanguage, displayedSections, officialMatchesLocale, locale, visibilityChecked, publicVerified]);
+
+  const runFullHtmlTranslation = async (
+    sourceHtml: string,
+    targetLocale: LocaleCode,
+    isAuto: boolean
+  ) => {
+    if (!sourceHtml || typeof DOMParser === 'undefined') return;
+    const runId = ++readmeRunIdRef.current;
+    setTranslatingReadme(true);
+    setNoTranslation(false);
+    setShowOriginalReadme(false);
+    setTranslatedReadmeHtml('');
+
+    try {
+      const doc = new DOMParser().parseFromString(sourceHtml, 'text/html');
+      const blockSelector = 'h1, h2, h3, h4, h5, p, li, blockquote, summary, td, th';
+      const candidates = Array.from(doc.body.querySelectorAll(blockSelector)).filter((el) => {
+        if (el.closest('pre, code')) return false;
+        if (el.querySelector(blockSelector)) return false;
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text.length < 4) return false;
+        if (!/[a-zA-Z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(text)) return false;
+        return true;
+      }).slice(0, 60);
+
+      if (candidates.length === 0) return;
+
+      const batches: Array<Array<{ el: Element; text: string }>> = [];
+      let current: Array<{ el: Element; text: string }> = [];
+      let currentLen = 0;
+      for (const el of candidates) {
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (current.length >= 5 || (current.length > 0 && currentLen + text.length > 1400)) {
+          batches.push(current);
+          current = [];
+          currentLen = 0;
+        }
+        current.push({ el, text });
+        currentLen += text.length;
+      }
+      if (current.length > 0) batches.push(current);
+
+      setReadmeProgress({ done: 0, total: candidates.length });
+      let done = 0;
+      let translatedCount = 0;
+      let hadUnavailable = false;
+      let consecutiveUnavailable = 0;
+
+      const applyTranslated = (el: Element, origText: string, trText: string) => {
+        const tr = trText.trim();
+        if (!tr || tr === origText) return false;
+        const hasMedia = !!el.querySelector('img, picture, video');
+        const hasRichInline = !!el.querySelector('a, code');
+        if (!hasMedia && !hasRichInline) {
+          el.textContent = tr;
+        } else if (hasMedia) {
+          const span = doc.createElement('span');
+          span.className = 'muggle-tr-block';
+          span.textContent = tr;
+          el.appendChild(span);
+        } else {
+          const origHtml = el.innerHTML;
+          el.textContent = '';
+          const trSpan = doc.createElement('span');
+          trSpan.className = 'muggle-tr-block';
+          trSpan.textContent = tr;
+          el.appendChild(trSpan);
+          if (bilingualMode) {
+            const origSpan = doc.createElement('span');
+            origSpan.className = 'muggle-orig-inline';
+            origSpan.innerHTML = origHtml;
+            el.appendChild(origSpan);
+          }
+        }
+        return true;
+      };
+
+      for (const batch of batches) {
+        if (readmeRunIdRef.current !== runId) return;
+        const joined = batch.map((b) => b.text).join('\n');
+        const res = await translateText(joined, targetLocale);
+        if (readmeRunIdRef.current !== runId) return;
+
+        if (!res.skippedSameLang && res.source === 'local-rules') {
+          hadUnavailable = true;
+          consecutiveUnavailable += 1;
+          done += batch.length;
+          setReadmeProgress({ done, total: candidates.length });
+          if (isAuto && consecutiveUnavailable >= 2) break;
+          continue;
+        }
+
+        consecutiveUnavailable = 0;
+        const lines = res.translated.split('\n').map((l) => l.trim());
+        if (lines.length === batch.length) {
+          batch.forEach((b, idx) => {
+            if (applyTranslated(b.el, b.text, lines[idx] || '')) translatedCount += 1;
+          });
+        } else {
+          for (const b of batch) {
+            if (readmeRunIdRef.current !== runId) return;
+            const single = await translateText(b.text, targetLocale);
+            if (applyTranslated(b.el, b.text, single.translated)) translatedCount += 1;
+          }
+        }
+
+        done += batch.length;
+        setReadmeProgress({ done, total: candidates.length });
+        if (translatedCount > 0) {
+          setTranslatedReadmeHtml(doc.body.innerHTML);
+          setReadmeTranslated(true);
+        }
+      }
+
+      if (readmeRunIdRef.current === runId) {
+        setReadmeTranslated(translatedCount > 0);
+        setNoTranslation(translatedCount === 0 && hadUnavailable);
+      }
+    } finally {
+      if (readmeRunIdRef.current === runId) {
+        setTranslatingReadme(false);
+      }
+    }
+  };
+
+  const runReadmeTranslation = async (
+    sections: RepoSnapshot['readmeSections'],
+    targetLocale: LocaleCode,
+    isAuto: boolean
+  ) => {
+    const targetSections = sections.slice(0, VISIBLE_README_LIMIT);
+    if (targetSections.length === 0) return;
+
+    const runId = ++readmeRunIdRef.current;
+    setTranslatingReadme(true);
+    setNoTranslation(false);
+    setShowOriginalReadme(false);
+    setReadmeProgress({ done: 0, total: targetSections.length });
+
+    let translatedCount = 0;
+    let hadUnavailable = false;
+    let consecutiveUnavailable = 0;
+
+    try {
+      for (let i = 0; i < targetSections.length; i++) {
+        if (readmeRunIdRef.current !== runId) return;
+        const sec = targetSections[i];
+        const sliceText = sec.text.slice(0, README_SECTION_TRANSLATE_MAX);
+        const [hRes, tRes] = await Promise.all([
+          translateText(sec.heading, targetLocale),
+          translateText(sliceText, targetLocale),
+        ]);
+        if (readmeRunIdRef.current !== runId) return;
+
+        setReadmeProgress({ done: i + 1, total: targetSections.length });
+
+        const unavailable =
+          !hRes.skippedSameLang &&
+          hRes.source === 'local-rules' &&
+          !tRes.skippedSameLang &&
+          tRes.source === 'local-rules';
+
+        if (unavailable) {
+          hadUnavailable = true;
+          consecutiveUnavailable += 1;
+          if (isAuto && consecutiveUnavailable >= 2) break;
+          continue;
+        }
+
+        consecutiveUnavailable = 0;
+        const changed =
+          (!!hRes.translated && hRes.translated !== sec.heading) ||
+          (!!tRes.translated && tRes.translated !== sliceText);
+        if (changed) {
+          translatedCount += 1;
+          setTranslatedSections((prev) => ({
+            ...prev,
+            [sec.id]: {
+              heading: hRes.translated || sec.heading,
+              text: tRes.translated ? tRes.translated + sec.text.slice(README_SECTION_TRANSLATE_MAX) : sec.text,
+            },
+          }));
+          setReadmeTranslated(true);
+        }
+      }
+
+      if (readmeRunIdRef.current === runId) {
+        setReadmeTranslated(translatedCount > 0);
+        setNoTranslation(translatedCount === 0 && hadUnavailable);
+      }
+    } finally {
+      if (readmeRunIdRef.current === runId) {
+        setTranslatingReadme(false);
+      }
+    }
+  };
+
+  // Auto-translate full README on open only after checking official localized READMEs & public visibility
+  useEffect(() => {
+    const key = `${snapshot.fullName}|${locale}`;
+    if (!visibilityChecked || officialAttemptedKey !== key || loadingOfficial || officialMatchesLocale) {
+      return;
+    }
+    if ((displayedSections.length === 0 && !activeSourceHtml) || (!activeOfficialVariant && isSameLanguage(snapshot.detectedLanguage, locale))) {
+      return;
+    }
+    setTranslatedSections({});
+    setTranslatedReadmeHtml('');
+    setReadmeTranslated(false);
+    setNoTranslation(false);
+    setShowOriginalReadme(false);
+    if (activeSourceHtml) {
+      void runFullHtmlTranslation(activeSourceHtml, locale, true);
+    } else {
+      void runReadmeTranslation(displayedSections, locale, true);
+    }
+
+    return () => {
+      readmeRunIdRef.current += 1;
+    };
+  }, [snapshot.fullName, activeSourceHtml, displayedSections, snapshot.detectedLanguage, locale, visibilityChecked, publicVerified, officialAttemptedKey, loadingOfficial, officialMatchesLocale, activeOfficialVariant]);
 
   const initialSignal = React.useRef(translateAllSignal);
   // Respond to top-bar "Translate All" signal
   useEffect(() => {
     if (translateAllSignal > initialSignal.current) {
-      handleTranslateReadme();
+      setShowOriginalReadme(false);
+      if (!readmeTranslated && !translatingReadme) {
+        void handleTranslateReadme();
+      }
       handleGenerateInsight();
     }
   }, [translateAllSignal]);
@@ -279,10 +693,21 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
     setInsightLoading(true);
     setAiDownloadPct(null);
     try {
-      const result = await generatePlainInsight(snapshot, locale, (pct) => {
+      const effectiveSnapshot = activeOfficialVariant
+        ? { ...snapshot, readmeText: effectiveReadmeText, readmeSections: displayedSections }
+        : snapshot;
+      const result = await generatePlainInsight(effectiveSnapshot, locale, (pct) => {
         if (pct > 0 && pct < 100) setAiDownloadPct(pct);
       });
       setInsight(result);
+    } catch (err) {
+      setInsight({
+        oneLiner: translatedDesc || snapshot.description || snapshot.fullName,
+        highlights: quickHighlights,
+        howToStart: quickHowToStart,
+        aiError: err instanceof Error ? err.message : 'Unexpected error',
+        source: descSource,
+      });
     } finally {
       setInsightLoading(false);
       setAiDownloadPct(null);
@@ -290,30 +715,33 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
   };
 
   const handleTranslateReadme = async () => {
-    if (translatingReadme || snapshot.readmeSections.length === 0) return;
-    setTranslatingReadme(true);
-    setNoTranslation(false);
-    try {
-      const targetSections = snapshot.readmeSections.slice(0, 8);
-      const next: Record<string, { heading: string; text: string }> = {};
-      for (const sec of targetSections) {
-        const [hRes, tRes] = await Promise.all([
-          translateText(sec.heading, locale),
-          translateText(sec.text.slice(0, 1800), locale),
-        ]);
-        if (hRes.translated === sec.heading && tRes.translated === sec.text.slice(0,1800)) continue;
-        next[sec.id] = {
-          heading: hRes.translated || sec.heading,
-          text: tRes.translated ? tRes.translated + sec.text.slice(1800) : sec.text,
-        };
-      }
-      setTranslatedSections(next);
-      setReadmeTranslated(Object.keys(next).length > 0);
-      setNoTranslation(!Object.keys(next).length);
-    } finally {
-      setTranslatingReadme(false);
+    if (translatingReadme) return;
+    if (activeSourceHtml) {
+      await runFullHtmlTranslation(activeSourceHtml, locale, false);
+    } else if (displayedSections.length > 0) {
+      await runReadmeTranslation(displayedSections, locale, false);
     }
   };
+
+  const handleOpenTranslationSettings = () => {
+    safeSendRuntimeMessage({ type: 'MUGGLE_OPEN_HUB', tab: 'settings' });
+  };
+
+  const handleOpenAiSettings = () => {
+    safeSendRuntimeMessage({ type: 'MUGGLE_OPEN_HUB', tab: 'ai' });
+  };
+
+  // Auto-run AI plain-language summary once per repo/locale/provider when user configured an AI provider
+  useEffect(() => {
+    if (!aiConfigured || !autoAiSummary || !visibilityChecked) return;
+    if (!snapshot.description && displayedSections.length === 0) return;
+    if (officialAttemptedKey !== `${snapshot.fullName}|${locale}` || loadingOfficial) return;
+    if (insight || insightLoading) return;
+    const key = `${snapshot.fullName}|${locale}|${aiProvider}`;
+    if (autoInsightKeyRef.current === key) return;
+    autoInsightKeyRef.current = key;
+    void handleGenerateInsight();
+  }, [aiConfigured, autoAiSummary, aiProvider, visibilityChecked, publicVerified, snapshot.fullName, snapshot.description, displayedSections.length, locale, officialAttemptedKey, loadingOfficial, insight, insightLoading]);
 
   const handleToggleBookmark = async () => {
     const res = await toggleBookmark({
@@ -390,7 +818,7 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
 
               {/* Translated / Plain Description */}
               <p className="mt-2 text-base text-slate-700 dark:text-slate-200 leading-relaxed">
-                {translatedDesc || snapshot.description || snapshot.fullName}
+                {translatedDesc || localizedFallbackOneLiner || snapshot.description || snapshot.fullName}
               </p>
 
               {bilingualMode && translatedDesc && translatedDesc !== snapshot.description && (
@@ -513,6 +941,208 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
         )}
       </section>
 
+      {/* PROMINENT FULL-WIDTH 3-SECOND PLAIN-LANGUAGE INSIGHT SPOTLIGHT */}
+      {(() => {
+        const displayOneLiner =
+          insight?.oneLiner || translatedDesc || localizedFallbackOneLiner || snapshot.description || snapshot.fullName;
+        const displayHighlights = insight ? insight.highlights : quickHighlights;
+        const displayHowToStart = insight ? insight.howToStart : quickHowToStart;
+
+        return (
+          <section
+            aria-label={t.aiInsightTitle}
+            className="relative overflow-hidden rounded-3xl border-2 border-indigo-200/90 dark:border-indigo-700/70 bg-gradient-to-br from-indigo-50/90 via-violet-50/50 to-white dark:from-indigo-950/50 dark:via-violet-950/30 dark:to-slate-800/95 shadow-card p-5 sm:p-6 space-y-4"
+          >
+            <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500" />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm shrink-0">
+                  <Sparkles className="w-4 h-4 text-amber-300" />
+                </span>
+                <h2 className="font-extrabold text-slate-900 dark:text-white text-base sm:text-lg m-0">
+                  {t.aiInsightTitle}
+                </h2>
+                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300">
+                  {sourceLabel(insight?.source || (insightLoading && aiConfigured ? 'byok-llm' : descSource))}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleOpenAiSettings}
+                  className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-white/80 dark:bg-slate-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-slate-600 dark:text-slate-300 border border-indigo-200/70 dark:border-indigo-700/70 cursor-pointer transition-colors"
+                >
+                  {t.aiSwitchBtn}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleGenerateInsight}
+                disabled={insightLoading}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 disabled:opacity-60 text-white font-bold text-xs shadow-glow cursor-pointer border-0 transition-all active:scale-[0.98] shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>
+                  {insightLoading
+                    ? aiDownloadPct !== null
+                      ? formatMsg(t.aiDownloadModelHint, { pct: aiDownloadPct })
+                      : t.aiGenerating
+                    : insight
+                    ? t.aiRegenerateBtn
+                    : t.aiGenerateBtn}
+                </span>
+              </button>
+            </div>
+
+            {!insightLoading && insight?.aiError && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300"
+              >
+                <span>{formatMsg(t.aiSummaryFallbackHint, { reason: insight.aiError })}</span>
+                <button
+                  type="button"
+                  onClick={handleOpenAiSettings}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold border-0 cursor-pointer shrink-0 transition-colors"
+                >
+                  {t.aiSwitchBtn}
+                </button>
+              </div>
+            )}
+
+            {insightLoading ? (
+              <div className="py-6 text-center space-y-2.5">
+                <div className="w-7 h-7 mx-auto rounded-full border-2 border-indigo-200 border-t-indigo-600 animate-spin" />
+                <p className="text-xs text-indigo-700 dark:text-indigo-300 font-medium">
+                  {aiDownloadPct !== null
+                    ? formatMsg(t.aiDownloadModelHint, { pct: aiDownloadPct })
+                    : t.aiGenerating}
+                </p>
+              </div>
+            ) : (() => {
+              const hasWho = !!insight?.whoIsItFor;
+              const hasStart = !!displayHowToStart;
+              const hasCaveats = !!insight?.caveats;
+              const bottomCount = Number(hasWho) + Number(hasStart) + Number(hasCaveats);
+              const bottomGridClass =
+                bottomCount === 1
+                  ? 'grid-cols-1'
+                  : bottomCount === 2
+                  ? 'grid-cols-1 sm:grid-cols-2'
+                  : 'grid-cols-1 md:grid-cols-3';
+
+              return (
+                <div className="space-y-3.5">
+                  {/* ROW 1: Equal-height What It Does + Analogy alongside Key Highlights */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-stretch">
+                    <div
+                      className={`${
+                        displayHighlights.length > 0 ? 'md:col-span-7' : 'md:col-span-12'
+                      } rounded-2xl bg-white/85 dark:bg-slate-900/60 border border-indigo-100 dark:border-indigo-800/50 p-4 h-full flex flex-col justify-center gap-3`}
+                    >
+                      <div>
+                        <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 mb-1">
+                          {t.aiWhatItDoes}
+                        </div>
+                        <p className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-snug m-0">
+                          {displayOneLiner}
+                        </p>
+                      </div>
+
+                      {insight?.plainAnalogy && (
+                        <div className="rounded-xl bg-violet-50/90 dark:bg-violet-950/40 border border-violet-200/80 dark:border-violet-800/60 px-3.5 py-2.5">
+                          <div className="text-[11px] font-bold text-violet-700 dark:text-violet-300 mb-0.5">
+                            {t.aiPlainAnalogy}
+                          </div>
+                          <p className="text-xs sm:text-sm text-violet-950/90 dark:text-violet-100 leading-relaxed m-0">
+                            {insight.plainAnalogy}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {displayHighlights.length > 0 && (
+                      <div className="md:col-span-5 rounded-2xl bg-white/85 dark:bg-slate-900/60 border border-indigo-100 dark:border-indigo-800/50 p-4 h-full">
+                        <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 mb-2">
+                          {t.aiHighlights}
+                        </div>
+                        <ul className="space-y-2 m-0 p-0 list-none">
+                          {displayHighlights.map((h, i) => (
+                            <li
+                              key={i}
+                              className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed"
+                            >
+                              <span className="w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-900/70 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] grid place-items-center shrink-0 mt-0.5">
+                                {i + 1}
+                              </span>
+                              <span>{h}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* ROW 2: Evenly distributed Who / How To Start / Caveats */}
+                  {bottomCount > 0 && (
+                    <div className={`grid ${bottomGridClass} gap-3.5 items-stretch`}>
+                      {hasWho && (
+                        <div className="rounded-2xl bg-sky-50/85 dark:bg-sky-950/35 border border-sky-200/80 dark:border-sky-800/60 p-3.5 h-full">
+                          <div className="text-xs font-bold text-sky-700 dark:text-sky-400 mb-1">
+                            {t.aiWhoIsItFor}
+                          </div>
+                          <p className="text-xs sm:text-sm text-sky-950/90 dark:text-sky-200 leading-relaxed m-0">
+                            {insight?.whoIsItFor}
+                          </p>
+                        </div>
+                      )}
+
+                      {hasStart && (
+                        <div className="rounded-2xl bg-emerald-50/80 dark:bg-emerald-950/35 border border-emerald-200/80 dark:border-emerald-800/60 p-3.5 h-full">
+                          <div className="text-xs font-bold text-emerald-700 dark:text-emerald-400 mb-1">
+                            {t.aiHowToStart}
+                          </div>
+                          <p className="text-xs sm:text-sm text-emerald-950/90 dark:text-emerald-200 leading-relaxed m-0">
+                            {displayHowToStart}
+                          </p>
+                        </div>
+                      )}
+
+                      {hasCaveats && (
+                        <div className="rounded-2xl bg-amber-50/85 dark:bg-amber-950/35 border border-amber-200/80 dark:border-amber-800/60 p-3.5 h-full">
+                          <div className="text-xs font-bold text-amber-800 dark:text-amber-300 mb-1">
+                            {t.aiCaveats}
+                          </div>
+                          <p className="text-xs sm:text-sm text-amber-950/90 dark:text-amber-200 leading-relaxed m-0">
+                            {insight?.caveats}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {!aiConfigured && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white/80 dark:bg-slate-900/60 border border-dashed border-violet-300 dark:border-violet-700/80 px-4 py-3">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed m-0 flex-1 min-w-[220px]">
+                  {t.aiUpgradeBanner}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleOpenAiSettings}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-700 hover:to-fuchsia-700 text-white text-xs font-bold cursor-pointer border-0 shadow-sm shrink-0 transition-all"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  <span>{t.aiUpgradeBtn}</span>
+                </button>
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       {/* TWO-COLUMN BODY */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* RIGHT COLUMN FIRST ON MOBILE: SMART DOWNLOAD POD */}
@@ -522,7 +1152,7 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
             loading={releaseLoading}
             rateLimited={rateLimited}
             userEnv={device}
-            mirrorsAllowed={allowExternalText()}
+            mirrorsAllowed={canUseExternal}
             detected={userEnv}
             manual={!!manualDevice}
             changeDevice={setManualDevice}
@@ -534,102 +1164,6 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
             customMirrorUrl={customMirrorUrl}
             onChangeMirror={onChangeMirror}
           />
-
-          {/* AI 3-SECOND INSIGHT CARD */}
-          <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-800/60 bg-gradient-to-b from-indigo-50/60 to-white dark:from-indigo-950/30 dark:to-slate-800/90 shadow-card p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white text-base">
-                <Sparkles className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                <span>{t.aiInsightTitle}</span>
-              </div>
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300">
-                {sourceLabel(insight?.source || descSource)}
-              </span>
-            </div>
-
-            {!insight && !insightLoading && (
-              <div className="space-y-3">
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {translatedDesc || snapshot.description}
-                </p>
-                {quickHighlights.length > 0 && (
-                  <ul className="space-y-1.5 m-0 p-0 list-none">
-                    {quickHighlights.map((h, i) => (
-                      <li
-                        key={i}
-                        className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 leading-relaxed"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 mt-1.5 shrink-0" />
-                        <span>{h}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <button
-                  type="button"
-                  onClick={handleGenerateInsight}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white font-bold text-sm shadow-glow cursor-pointer border-0 transition-all active:scale-[0.99]"
-                >
-                  <Sparkles className="w-4 h-4 text-amber-300" />
-                  <span>{t.aiGenerateBtn}</span>
-                </button>
-              </div>
-            )}
-
-            {insightLoading && (
-              <div className="py-4 text-center space-y-2">
-                <div className="w-7 h-7 mx-auto rounded-full border-2 border-indigo-200 border-t-indigo-600 animate-spin" />
-                <p className="text-xs text-indigo-700 dark:text-indigo-300 font-medium">
-                  {aiDownloadPct !== null
-                    ? formatMsg(t.aiDownloadModelHint, { pct: aiDownloadPct })
-                    : t.aiGenerating}
-                </p>
-              </div>
-            )}
-
-            {insight && !insightLoading && (
-              <div className="space-y-3.5 text-sm">
-                <div>
-                  <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 mb-1">
-                    {t.aiWhatItDoes}
-                  </div>
-                  <p className="text-slate-800 dark:text-slate-100 leading-relaxed font-medium">
-                    {insight.oneLiner}
-                  </p>
-                </div>
-
-                {insight.highlights.length > 0 && (
-                  <div>
-                    <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 mb-1.5">
-                      {t.aiHighlights}
-                    </div>
-                    <ul className="space-y-1.5 m-0 p-0 list-none">
-                      {insight.highlights.map((h, i) => (
-                        <li
-                          key={i}
-                          className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 leading-relaxed"
-                        >
-                          <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 mt-1.5 shrink-0" />
-                          <span>{h}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {insight.howToStart && (
-                  <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-700 p-3">
-                    <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 mb-1">
-                      {t.aiHowToStart}
-                    </div>
-                    <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
-                      {insight.howToStart}
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
         </aside>
 
         {/* LEFT MAIN CONTENT COLUMN */}
@@ -697,68 +1231,178 @@ export const RepoMuggleView: React.FC<RepoMuggleViewProps> = ({
               {activeTab === 'overview' && (
                 <div className="space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-700/70">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      README · {Math.min(snapshot.readmeSections.length,8)}
-                    </div>
-                    {!sameLangNotice && snapshot.readmeSections.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleTranslateReadme}
-                        disabled={translatingReadme}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
-                      >
-                        <Languages className="w-3.5 h-3.5" />
-                        <span>
-                          {translatingReadme
-                            ? t.translating
-                            : readmeTranslated
-                            ? t.translatedTag
-                            : t.translatePageBtn}
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span>README · {displayedSections.length}</span>
+                      {loadingOfficial && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">
+                          {formatMsg(t.officialReadmeLoading, { lang: getLocaleMeta(locale).nativeName })}
                         </span>
-                      </button>
+                      )}
+                      {!loadingOfficial && activeOfficialVariant && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold">
+                          {formatMsg(t.officialReadmeBadge, { lang: activeOfficialVariant.label })}
+                        </span>
+                      )}
+                      {!loadingOfficial && translatingReadme && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">
+                          {t.translating} ({readmeProgress.done}/{readmeProgress.total})
+                        </span>
+                      )}
+                      {!loadingOfficial && !activeOfficialVariant && !translatingReadme && readmeTranslated && !showOriginalReadme && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">
+                          {t.autoTranslatedTag}
+                        </span>
+                      )}
+                    </div>
+                    {!officialMatchesLocale && !(!activeOfficialVariant && sameLangNotice) && displayedSections.length > 0 && (
+                      translatingReadme ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 opacity-60 text-white text-xs font-semibold border-0 shadow-sm"
+                        >
+                          <Languages className="w-3.5 h-3.5" />
+                          <span>
+                            {t.translating} ({readmeProgress.done}/{readmeProgress.total})
+                          </span>
+                        </button>
+                      ) : readmeTranslated ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowOriginalReadme((v) => !v)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-600 text-xs font-semibold cursor-pointer shadow-sm transition-colors"
+                        >
+                          <Languages className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>{showOriginalReadme ? t.showTranslatedBtn : t.showOriginalBtn}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleTranslateReadme}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
+                        >
+                          <Languages className="w-3.5 h-3.5" />
+                          <span>{t.translatePageBtn}</span>
+                        </button>
+                      )
                     )}
                   </div>
 
-                  {noTranslation && <p role="status" className="mb-3 text-sm text-amber-700 dark:text-amber-300">{t.originalHint}</p>}
-                  {snapshot.readmeSections.length === 0 ? (
-                    <p className="text-sm text-slate-500 dark:text-slate-400">
-                      {translatedDesc || snapshot.description || 'No README found on this page.'}
-                    </p>
-                  ) : (
-                    <div className="space-y-5">
-                      {snapshot.readmeSections.slice(0, 8).map((sec) => {
-                        const tr = translatedSections[sec.id];
+                  {snapshot.readmeVariants.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-slate-500 dark:text-slate-400 font-medium mr-0.5">
+                        {t.officialReadmeAvailable}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={loadingOfficial}
+                        onClick={() => void loadOfficialVariant(null)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                          !activeOfficialVariant
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                        }`}
+                      >
+                        {t.officialReadmeDefault}
+                      </button>
+                      {snapshot.readmeVariants.map((variant) => {
+                        const isSelected =
+                          activeOfficialVariant?.path === variant.path &&
+                          activeOfficialVariant?.ref === variant.ref;
                         return (
-                          <article
-                            key={sec.id}
-                            className="rounded-xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200/60 dark:border-slate-700/60 p-4 space-y-2"
+                          <button
+                            key={`${variant.locale}-${variant.path}`}
+                            type="button"
+                            disabled={loadingOfficial}
+                            onClick={() => void loadOfficialVariant(variant)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                            }`}
                           >
-                            <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
-                              <span>{tr?.heading || sec.heading}</span>
-                              {tr && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-semibold">
-                                  {t.translatedTag}
-                                </span>
-                              )}
-                            </h3>
-                            <p className="text-sm text-slate-700 dark:text-slate-200 whitespace-pre-line leading-relaxed break-words">
-                              {tr?.text || sec.text}
-                            </p>
-                            {bilingualMode && tr && tr.text !== sec.text && (
-                              <details className="pt-1">
-                                <summary className="text-xs text-slate-400 hover:text-indigo-500 cursor-pointer select-none">
-                                  Original ({sec.heading})
-                                </summary>
-                                <p className="mt-1.5 text-xs text-slate-400 dark:text-slate-500 whitespace-pre-line leading-relaxed">
-                                  {sec.text}
-                                </p>
-                              </details>
-                            )}
-                          </article>
+                            {variant.label}
+                          </button>
                         );
                       })}
                     </div>
                   )}
+
+                  {noTranslation && !officialMatchesLocale && (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 px-3.5 py-2.5 text-xs sm:text-sm text-amber-800 dark:text-amber-300"
+                    >
+                      <span>{t.originalHint}</span>
+                      {canUseExternal && (
+                        <button
+                          type="button"
+                          onClick={handleOpenTranslationSettings}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer border-0 shrink-0 transition-colors"
+                        >
+                          <span>{t.openTranslationSettings}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {(() => {
+                    const renderedReadmeHtml =
+                      !showOriginalReadme && !officialMatchesLocale && translatedReadmeHtml
+                        ? translatedReadmeHtml
+                        : activeSourceHtml;
+                    if (renderedReadmeHtml) {
+                      return (
+                        <div className="rounded-2xl bg-slate-50/40 dark:bg-slate-900/35 border border-slate-200/60 dark:border-slate-700/60 p-5 sm:p-6">
+                          <div
+                            className="muggle-readme"
+                            dangerouslySetInnerHTML={{ __html: renderedReadmeHtml }}
+                          />
+                        </div>
+                      );
+                    }
+                    if (displayedSections.length === 0) {
+                      return (
+                        <p className="text-sm text-slate-500 dark:text-slate-400">
+                          {translatedDesc || localizedFallbackOneLiner || snapshot.description || 'No README found on this page.'}
+                        </p>
+                      );
+                    }
+                    return (
+                      <div className="space-y-5">
+                        {displayedSections.map((sec) => {
+                          const activeTr = !showOriginalReadme && !officialMatchesLocale ? translatedSections[sec.id] : undefined;
+                          return (
+                            <article
+                              key={sec.id}
+                              className="rounded-xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200/60 dark:border-slate-700/60 p-4 space-y-2"
+                            >
+                              <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
+                                <span>{activeTr?.heading || sec.heading}</span>
+                                {activeTr && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-semibold">
+                                    {t.translatedTag}
+                                  </span>
+                                )}
+                              </h3>
+                              <p className="text-sm text-slate-700 dark:text-slate-200 whitespace-pre-line leading-relaxed break-words">
+                                {activeTr?.text || sec.text}
+                              </p>
+                              {bilingualMode && activeTr && activeTr.text !== sec.text && (
+                                <details className="pt-1">
+                                  <summary className="text-xs text-slate-400 hover:text-indigo-500 cursor-pointer select-none">
+                                    Original ({sec.heading})
+                                  </summary>
+                                  <p className="mt-1.5 text-xs text-slate-400 dark:text-slate-500 whitespace-pre-line leading-relaxed">
+                                    {sec.text}
+                                  </p>
+                                </details>
+                              )}
+                            </article>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 

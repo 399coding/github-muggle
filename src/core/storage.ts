@@ -1,5 +1,6 @@
 import type { AppSettings, BookmarkItem } from '../types';
 import { detectBrowserLocale } from '../i18n';
+import { getAIProviderMeta } from './aiProviders';
 
 const SETTINGS_KEY = 'muggle_settings_v1';
 const BOOKMARKS_KEY = 'muggle_bookmarks_v1';
@@ -8,22 +9,26 @@ const MAX_CACHE_ENTRIES = 120;
 
 export function getDefaultSettings(): AppSettings {
   const locale = detectBrowserLocale();
+  const defaultProvider = locale === 'zh-CN' ? 'siliconflow' : 'gemini';
   return {
     locale,
     autoTransform: false,
+    autoAiSummary: true,
     showFloatingButton: true,
     bilingualMode: true,
     theme: 'auto',
-    webTranslation: false,
+    webTranslation: true,
     downloadMirror: 'direct',
     customMirrorUrl: '',
     githubToken: '',
     byok: {
       enabled: false,
-      provider: 'gemini',
+      provider: defaultProvider,
       apiKey: '',
-      model: 'gemini-2.5-flash',
+      model: getAIProviderMeta(defaultProvider).defaultModel,
       ollamaUrl: 'http://localhost:11434',
+      providerKeys: {},
+      providerModels: {},
     },
   };
 }
@@ -39,15 +44,28 @@ export async function loadSettings(): Promise<AppSettings> {
     const res = await chrome.storage.local.get(SETTINGS_KEY);
     const saved = res[SETTINGS_KEY] as Partial<AppSettings> | undefined;
     if (!saved) return defaults;
+    const mergedByok = {
+      ...defaults.byok,
+      ...(saved.byok || {}),
+      ...(saved.webTranslation === undefined ? { enabled: false } : {}),
+    };
+    const providerKeys = { ...(mergedByok.providerKeys || {}) };
+    const providerModels = { ...(mergedByok.providerModels || {}) };
+    if (mergedByok.apiKey?.trim() && !providerKeys[mergedByok.provider]) {
+      providerKeys[mergedByok.provider] = mergedByok.apiKey;
+    }
+    if (mergedByok.model?.trim() && !providerModels[mergedByok.provider]) {
+      providerModels[mergedByok.provider] = mergedByok.model;
+    }
     return {
       ...defaults,
       ...saved,
       // Earlier Chinese installs auto-selected a proxy. Require a fresh choice.
-      ...(saved.webTranslation === undefined ? {downloadMirror: 'direct' as const} : {}),
+      ...(saved.webTranslation === undefined ? { downloadMirror: 'direct' as const } : {}),
       byok: {
-        ...defaults.byok,
-        ...(saved.byok || {}),
-        ...(saved.webTranslation === undefined ? {enabled:false} : {}),
+        ...mergedByok,
+        providerKeys,
+        providerModels,
       },
     };
   } catch {
@@ -65,20 +83,62 @@ export function saveSettings(partial: Partial<AppSettings>): Promise<AppSettings
 
 async function persistSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
   const current = await loadSettings();
+  const providerKeys = {
+    ...(current.byok.providerKeys || {}),
+    ...(partial.byok?.providerKeys || {}),
+  };
+  const providerModels = {
+    ...(current.byok.providerModels || {}),
+    ...(partial.byok?.providerModels || {}),
+  };
+
+  // Ensure the previously active provider's key and model are safely persisted before switching
+  if (current.byok.apiKey?.trim()) {
+    providerKeys[current.byok.provider] = current.byok.apiKey;
+  }
+  if (current.byok.model?.trim()) {
+    providerModels[current.byok.provider] = current.byok.model;
+  }
+
   const next: AppSettings = {
     ...current,
     ...partial,
     byok: {
       ...current.byok,
       ...(partial.byok || {}),
+      providerKeys,
+      providerModels,
     },
   };
+
   if (next.byok.provider !== current.byok.provider) {
-    next.byok.apiKey = '';
+    // Strict isolation: only restore a key explicitly belonging to the target provider
+    next.byok.apiKey = providerKeys[next.byok.provider] || '';
+    next.byok.model =
+      providerModels[next.byok.provider] || getAIProviderMeta(next.byok.provider).defaultModel;
     next.byok.enabled = false;
+  } else {
+    if (next.byok.apiKey?.trim()) {
+      providerKeys[next.byok.provider] = next.byok.apiKey;
+    } else if (partial.byok && 'apiKey' in partial.byok) {
+      delete providerKeys[next.byok.provider];
+    }
+    if (next.byok.model?.trim()) {
+      providerModels[next.byok.provider] = next.byok.model;
+    }
+  }
+  next.byok.providerKeys = providerKeys;
+  next.byok.providerModels = providerModels;
+
+  if ('webTranslation' in partial) {
+    next.webTranslationUserSet = true;
   }
   if (hasChromeStorage()) {
-    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    try {
+      await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    } catch {
+      // Ignore invalidated extension context after reload
+    }
   }
   return next;
 }
@@ -95,7 +155,11 @@ export async function loadBookmarks(): Promise<BookmarkItem[]> {
 
 export async function saveBookmarks(items: BookmarkItem[]): Promise<void> {
   if (!hasChromeStorage()) return;
-  await chrome.storage.local.set({ [BOOKMARKS_KEY]: items });
+  try {
+    await chrome.storage.local.set({ [BOOKMARKS_KEY]: items });
+  } catch {
+    // Ignore invalidated extension context after reload
+  }
 }
 
 export async function toggleBookmark(item: Omit<BookmarkItem, 'savedAt'>): Promise<{ saved: boolean; list: BookmarkItem[] }> {
@@ -155,30 +219,34 @@ export async function setCached<T>(key: string, value: T, ttlMs = 1000 * 60 * 60
 
 async function pruneCache(): Promise<void> {
   if (!hasChromeStorage()) return;
-  const all = await chrome.storage.local.get(null);
-  const cacheEntries: Array<{ key: string; createdAt: number; expiresAt: number }> = [];
-  const now = Date.now();
-  const toRemove: string[] = [];
+  try {
+    const all = await chrome.storage.local.get(null);
+    const cacheEntries: Array<{ key: string; createdAt: number; expiresAt: number }> = [];
+    const now = Date.now();
+    const toRemove: string[] = [];
 
-  for (const [k, v] of Object.entries(all)) {
-    if (!k.startsWith(CACHE_PREFIX)) continue;
-    const env = v as CacheEnvelope<unknown>;
-    if (!env || now > env.expiresAt) {
-      toRemove.push(k);
-    } else {
-      cacheEntries.push({ key: k, createdAt: env.createdAt || 0, expiresAt: env.expiresAt });
+    for (const [k, v] of Object.entries(all)) {
+      if (!k.startsWith(CACHE_PREFIX)) continue;
+      const env = v as CacheEnvelope<unknown>;
+      if (!env || now > env.expiresAt) {
+        toRemove.push(k);
+      } else {
+        cacheEntries.push({ key: k, createdAt: env.createdAt || 0, expiresAt: env.expiresAt });
+      }
     }
-  }
 
-  if (cacheEntries.length > MAX_CACHE_ENTRIES) {
-    cacheEntries.sort((a, b) => a.createdAt - b.createdAt);
-    const overflow = cacheEntries.length - MAX_CACHE_ENTRIES;
-    for (let i = 0; i < overflow; i++) {
-      toRemove.push(cacheEntries[i].key);
+    if (cacheEntries.length > MAX_CACHE_ENTRIES) {
+      cacheEntries.sort((a, b) => a.createdAt - b.createdAt);
+      const overflow = cacheEntries.length - MAX_CACHE_ENTRIES;
+      for (let i = 0; i < overflow; i++) {
+        toRemove.push(cacheEntries[i].key);
+      }
     }
-  }
 
-  if (toRemove.length > 0) {
-    await chrome.storage.local.remove(toRemove);
+    if (toRemove.length > 0) {
+      await chrome.storage.local.remove(toRemove);
+    }
+  } catch {
+    // Ignore invalidated extension context or quota errors
   }
 }

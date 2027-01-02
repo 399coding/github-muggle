@@ -65,6 +65,13 @@ export interface ReadmeSection {
   category: 'intro' | 'features' | 'install' | 'usage' | 'other';
 }
 
+export interface ReadmeVariant {
+  locale: LocaleCode;
+  label: string;
+  path: string;
+  ref?: string;
+}
+
 export interface RepoSnapshot {
   owner: string;
   repo: string;
@@ -84,7 +91,9 @@ export interface RepoSnapshot {
   latestReleaseTag: string;
   latestReleaseUrl: string;
   readmeText: string;
+  readmeHtml: string;
   readmeSections: ReadmeSection[];
+  readmeVariants: ReadmeVariant[];
   galleryImages: string[];
   fileNames: string[];
   detectedLanguage: string;
@@ -130,12 +139,23 @@ export interface AIStatus {
   promptState: string;
 }
 
+export type AIProviderId =
+  | 'siliconflow'
+  | 'zhipu'
+  | 'deepseek'
+  | 'gemini'
+  | 'openrouter'
+  | 'groq'
+  | 'ollama';
+
 export interface BYOKConfig {
   enabled: boolean;
-  provider: 'gemini' | 'groq' | 'openrouter' | 'ollama';
+  provider: AIProviderId;
   apiKey: string;
   model: string;
   ollamaUrl: string;
+  providerKeys?: Partial<Record<AIProviderId, string>>;
+  providerModels?: Partial<Record<AIProviderId, string>>;
 }
 
 export type DownloadMirrorId = 'direct' | 'ghfast' | 'ghproxy_com' | 'ghproxy_net' | 'custom';
@@ -143,7 +163,9 @@ export type DownloadMirrorId = 'direct' | 'ghfast' | 'ghproxy_com' | 'ghproxy_ne
 export interface AppSettings {
   locale: LocaleCode;
   webTranslation: boolean;
+  webTranslationUserSet?: boolean;
   autoTransform: boolean;
+  autoAiSummary: boolean;
   showFloatingButton: boolean;
   bilingualMode: boolean;
   theme: 'auto' | 'light' | 'dark';
@@ -189,9 +211,38 @@ export interface SearchResultCard {
 
 export interface RepoInsight {
   oneLiner: string;
+  plainAnalogy?: string;
+  whoIsItFor?: string;
   highlights: string[];
   howToStart: string;
+  caveats?: string;
+  aiError?: string;
   source: AIEngineSource;
+}
+
+export interface AiSearchPick {
+  fullName: string;
+  badge: string;
+  reason: string;
+  bestFor?: string;
+  card: SearchResultCard;
+}
+
+export interface AiSearchResult {
+  question: string;
+  answer: string;
+  picks: AiSearchPick[];
+  moreCandidates: SearchResultCard[];
+  followUps: string[];
+  executedQueries: string[];
+  verifiedCount: number;
+  providerLabel: string;
+  modelName: string;
+  rateLimited?: boolean;
+  fallbackMode?: boolean;
+  webGrounded?: boolean;
+  webSources?: Array<{ title: string; url: string }>;
+  error?: string;
 }
 
 export type GitHubPageKind = 'repo' | 'search' | 'trending' | 'home' | 'other';

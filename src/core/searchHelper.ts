@@ -24,8 +24,21 @@ const COMMON_INTENT_MAP: Array<[RegExp, string]> = [
   [/电子书|電子書|本|책/gi, 'ebook reader'],
   [/ai\s*(画图|繪圖|绘画|画像生成)/gi, 'ai image generator'],
   [/ai\s*(聊天|助手|チャット|채팅)/gi, 'ai chat client'],
+  [/浏览器|瀏覽器|ブラウザ|브라우저/gi, 'web browser'],
+  [/剪贴板|剪貼簿|クリップボード|클립보드/gi, 'clipboard manager'],
+  [/漫画|漫畫|マンガ|만화/gi, 'manga reader'],
+  [/思维导图|心智圖|マインドマップ|마인드맵/gi, 'mind map'],
+  [/流程图|流程圖|フローチャート/gi, 'flowchart diagram'],
+  [/壁纸|桌布|壁紙|배경화면/gi, 'wallpaper'],
+  [/压缩|解压|壓縮|解壓/gi, 'archive manager'],
+  [/网盘|私有云|雲端硬碟/gi, 'self-hosted cloud'],
+  [/去广告|廣告攔截|広告ブロック|광고 차단/gi, 'ad blocker'],
+  [/白板|ホワイトボード/gi, 'whiteboard'],
   [/替代品|替代|代替|대체|alternativa/gi, 'open source alternative'],
 ];
+
+const CONVERSATIONAL_FILLER_RE =
+  /有什么|有没有|求推荐|推荐几个|推荐一款|推荐|好用的|最好用的|帮我找|请问|哪款|什么|一款|几个|吗|呢|啊|[？?]/g;
 
 export function buildQuickRuleSearchQuery(rawQuery: string, preferReadyApps: boolean): string {
   let q = rawQuery.trim();
@@ -38,7 +51,9 @@ export function buildQuickRuleSearchQuery(rawQuery: string, preferReadyApps: boo
       transformed = transformed.replace(pattern, ` ${replacement} `);
     }
   }
+  transformed = transformed.replace(CONVERSATIONAL_FILLER_RE, ' ');
   transformed = transformed.replace(/\s+/g, ' ').trim();
+  if (!transformed) transformed = q;
 
   // If user asked for ready-to-use apps and didn't type GitHub qualifiers
   const hasQualifiers = /(stars:|language:|topic:|in:)/i.test(transformed);
@@ -46,6 +61,36 @@ export function buildQuickRuleSearchQuery(rawQuery: string, preferReadyApps: boo
     return `${transformed} stars:>100`;
   }
   return transformed;
+}
+
+const SEO_SPAM_TAIL_RE = /={2,}\s*\S{12,}.*$/;
+const DEPRECATED_PREFIX_RE = /^\s*[\[(]?\s*(?:deprecated|archived|unmaintained|no longer maintained|已弃用|已废弃)/i;
+
+export function cleanRepoDescription(raw: string, maxLen = 180): string {
+  const withoutSpamTail = String(raw || '').replace(SEO_SPAM_TAIL_RE, ' ');
+  const normalized = withoutSpamTail.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, maxLen).trimEnd()}…`;
+}
+
+export function isSpamOrDeprecatedRepo(repo: {
+  description?: string;
+  archived?: boolean;
+  topics?: string[];
+}): boolean {
+  if (repo.archived) return true;
+  const raw = String(repo.description || '').trim();
+  if (!raw) return false;
+  if (DEPRECATED_PREFIX_RE.test(raw)) return true;
+  // SEO keyword-stuffing pattern seen in spam/mirror repos (e.g. "==磁猫...")
+  if (/={2,}\s*[\u4e00-\u9fffA-Za-z0-9]{16,}/.test(raw)) return true;
+  if (raw.length > 350) {
+    const cjkChars = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
+    const punctChars = (raw.match(/[.,;:!?。，；：！？、()（）]/g) || []).length;
+    if (cjkChars > 180 && punctChars / raw.length < 0.02) return true;
+  }
+  return false;
 }
 
 export function buildGitHubSearchUrl(query: string, muggleFlag = true): string {

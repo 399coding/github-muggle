@@ -1,6 +1,6 @@
 {
   "name": "github-muggle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "GitHub Muggle (GitHub 麻瓜版) - Turn GitHub into a beginner-friendly open-source app store and multilingual translator with zero backend.",

@@ -1,11 +1,13 @@
-export { localModelUrl, allowExternalText, modelOrigins, translationOrigins } from '../src/core/services';
-export { getDefaultSettings, loadSettings, saveSettings } from '../src/core/storage';
+export { localModelUrl, allowExternalText, markVerifiedPublicRepo, resetVerifiedPublicRepos, safeSendRuntimeMessage, modelOrigins, translationOrigins } from '../src/core/services';
+export { getDefaultSettings, loadSettings, saveSettings, saveBookmarks } from '../src/core/storage';
 export { fetchLatestRelease } from '../src/core/githubApi';
 export { buildDownloadPlan } from '../src/core/downloader';
 export { classifyRepo } from '../src/core/classifier';
-export { detectGitHubPageKind } from '../src/core/parser';
-export { buildQuickRuleSearchQuery } from '../src/core/searchHelper';
+export { detectGitHubPageKind, extractQuickSummarySnippets, extractLocalizedOneLiner, sanitizeDocUrl, detectReadmeVariants } from '../src/core/parser';
+export { buildQuickRuleSearchQuery, cleanRepoDescription, isSpamOrDeprecatedRepo } from '../src/core/searchHelper';
 export { getDict, LOCALE_LIST } from '../src/i18n';
 export { CURATED_APPS, ALTERNATIVE_SHORTCUTS } from '../src/core/curatedData';
-export { buildFreshRisingQuery, SURPRISE_THEMES, CATEGORY_LIVE_QUERIES } from '../src/core/githubApi';
+export { buildFreshRisingQuery, buildHotTrendingQuery, READY_APP_QUERIES, SURPRISE_THEMES, CATEGORY_LIVE_QUERIES } from '../src/core/githubApi';
 export { applyDownloadMirror, DOWNLOAD_MIRRORS } from '../src/core/downloadMirror';
+export { AI_PROVIDERS, GITHUB_TOKEN_CREATE_URL, getAIProviderMeta } from '../src/core/aiProviders';
+export { parseJsonInsight, translateManyTexts, sanitizeAiGitHubQuery, parseAiSearchPlan, parseAiSearchRecommendation } from '../src/core/aiEngine';

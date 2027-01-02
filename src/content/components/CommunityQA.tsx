@@ -25,35 +25,52 @@ export const CommunityQA: React.FC<CommunityQAProps> = ({
   const [rateLimited, setRateLimited] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [translatedDone, setTranslatedDone] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setTranslatedDone(false);
+    setShowOriginal(false);
+    setTranslating(false);
     fetchTopIssuesQA(owner, repo).then(async (res) => {
       if (!active) return;
       setIssues(res.issues);
       setRateLimited(res.rateLimited);
       setLoading(false);
 
-      // Auto-translate fetched Issue titles when they are not already in user's locale
+      // Auto-translate fetched Issue titles and bodies when they are not already in user's locale
       if (res.issues.length > 0) {
         const sample = res.issues.map((it) => it.title).join(' ');
         const detected = detectTextLanguageSimple(sample);
         if (!isSameLanguage(detected, locale)) {
-          const translatedTitles = await Promise.all(
-            res.issues.map(async (item) => {
-              const titleRes = await translateText(item.title, locale);
-              return titleRes.translated;
-            })
-          );
-          if (!active) return;
-          setIssues((prev) =>
-            prev.map((item, idx) => ({
-              ...item,
-              translatedTitle: translatedTitles[idx] || item.translatedTitle,
-            }))
-          );
+          setTranslating(true);
+          try {
+            const updated = await Promise.all(
+              res.issues.map(async (item) => {
+                const titleRes = await translateText(item.title, locale);
+                const bodyRes = item.bodyPreview
+                  ? await translateText(item.bodyPreview, locale)
+                  : { translated: '' };
+                return {
+                  ...item,
+                  translatedTitle: titleRes.translated || item.translatedTitle,
+                  translatedBody: bodyRes.translated || item.translatedBody,
+                };
+              })
+            );
+            if (!active) return;
+            setIssues(updated);
+            setTranslatedDone(
+              updated.some(
+                (i) =>
+                  (!!i.translatedTitle && i.title !== i.translatedTitle) ||
+                  (!!i.translatedBody && i.translatedBody !== i.bodyPreview)
+              )
+            );
+          } finally {
+            if (active) setTranslating(false);
+          }
         }
       }
     });
@@ -65,6 +82,7 @@ export const CommunityQA: React.FC<CommunityQAProps> = ({
   const handleTranslateAll = async () => {
     if (translating || issues.length === 0) return;
     setTranslating(true);
+    setShowOriginal(false);
     try {
       const updated = await Promise.all(
         issues.map(async (item) => {
@@ -94,15 +112,26 @@ export const CommunityQA: React.FC<CommunityQAProps> = ({
         </p>
         <div className="flex items-center gap-2 shrink-0">
           {issues.length > 0 && (
-            <button
-              type="button"
-              onClick={handleTranslateAll}
-              disabled={translating}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
-            >
-              <Languages className="w-3.5 h-3.5" />
-              <span>{translating ? t.translating : translatedDone ? t.translatedTag : t.qaTranslateAll}</span>
-            </button>
+            translatedDone && !translating ? (
+              <button
+                type="button"
+                onClick={() => setShowOriginal((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer shadow-sm transition-colors"
+              >
+                <Languages className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span>{showOriginal ? t.showTranslatedBtn : t.showOriginalBtn}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleTranslateAll}
+                disabled={translating}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
+              >
+                <Languages className="w-3.5 h-3.5" />
+                <span>{translating ? t.translating : t.qaTranslateAll}</span>
+              </button>
+            )
           )}
           <a
             href={`https://github.com/${owner}/${repo}/issues/new/choose`}
@@ -165,16 +194,16 @@ export const CommunityQA: React.FC<CommunityQAProps> = ({
                   </div>
 
                   <h4 className="font-semibold text-sm text-slate-900 dark:text-white leading-snug">
-                    {issue.translatedTitle || issue.title}
+                    {(!showOriginal && issue.translatedTitle) || issue.title}
                   </h4>
 
-                  {bilingualMode && issue.translatedTitle && issue.translatedTitle !== issue.title && (
+                  {bilingualMode && !showOriginal && issue.translatedTitle && issue.translatedTitle !== issue.title && (
                     <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">{issue.title}</p>
                   )}
 
                   {(issue.translatedBody || issue.bodyPreview) && (
                     <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 line-clamp-2 leading-relaxed">
-                      {issue.translatedBody || issue.bodyPreview}
+                      {(!showOriginal && issue.translatedBody) || issue.bodyPreview}
                     </p>
                   )}
                 </div>

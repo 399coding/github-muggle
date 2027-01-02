@@ -26,6 +26,8 @@ export const SearchListView: React.FC<SearchListViewProps> = ({
   const [hideDevLibs, setHideDevLibs] = useState(kind === 'trending');
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [translating, setTranslating] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const runIdRef = React.useRef(0);
 
   const visibleItems = useMemo(() => {
     if (!hideDevLibs) return items;
@@ -33,30 +35,60 @@ export const SearchListView: React.FC<SearchListViewProps> = ({
     return filtered.length > 0 ? filtered : items;
   }, [items, hideDevLibs]);
 
-  const handleTranslateCards = async () => {
-    if (translating) return;
+  const runTranslateCards = async (targetItems: SearchResultCard[], targetLocale: LocaleCode, isAuto: boolean) => {
+    const targets = targetItems.slice(0, 15).filter((item) => !!item.description);
+    if (targets.length === 0) return;
+
+    const runId = ++runIdRef.current;
     setTranslating(true);
+    setShowOriginal(false);
+    let consecutiveUnavailable = 0;
+
     try {
-      const entries = await Promise.all(
-        visibleItems.slice(0, 15).map(async (item) => {
-          if (!item.description) return [item.fullName, ''] as const;
-          const res = await translateText(item.description, locale);
-          return [item.fullName, res.translated] as const;
-        })
-      );
-      const next: Record<string, string> = { ...translations };
-      for (const [k, v] of entries) {
-        if (v) next[k] = v;
+      for (const item of targets) {
+        if (runIdRef.current !== runId) return;
+        const res = await translateText(item.description, targetLocale);
+        if (runIdRef.current !== runId) return;
+
+        if (res.skippedSameLang) {
+          consecutiveUnavailable = 0;
+          continue;
+        }
+        if (res.source === 'local-rules') {
+          consecutiveUnavailable += 1;
+          if (isAuto && consecutiveUnavailable >= 2) break;
+          continue;
+        }
+        consecutiveUnavailable = 0;
+        if (res.translated && res.translated !== item.description) {
+          setTranslations((prev) => ({ ...prev, [item.fullName]: res.translated }));
+        }
       }
-      setTranslations(next);
     } finally {
-      setTranslating(false);
+      if (runIdRef.current === runId) {
+        setTranslating(false);
+      }
     }
   };
 
+  const handleTranslateCards = async () => {
+    if (translating) return;
+    await runTranslateCards(visibleItems, locale, false);
+  };
+
+  useEffect(() => {
+    setTranslations({});
+    setShowOriginal(false);
+    void runTranslateCards(items, locale, true);
+    return () => {
+      runIdRef.current += 1;
+    };
+  }, [items, locale]);
+
   useEffect(() => {
     if (translateAllSignal > 0) {
-      handleTranslateCards();
+      setShowOriginal(false);
+      void handleTranslateCards();
     }
   }, [translateAllSignal]);
 
@@ -87,22 +119,33 @@ export const SearchListView: React.FC<SearchListViewProps> = ({
             <span>{t.trendingHideDevLibs}</span>
           </label>
 
-          <button
-            type="button"
-            onClick={handleTranslateCards}
-            disabled={translating}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
-          >
-            <Languages className="w-4 h-4" />
-            <span>{translating ? t.translating : t.translatePageBtn}</span>
-          </button>
+          {Object.keys(translations).length > 0 && !translating ? (
+            <button
+              type="button"
+              onClick={() => setShowOriginal((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer shadow-sm transition-colors"
+            >
+              <Languages className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <span>{showOriginal ? t.showTranslatedBtn : t.showOriginalBtn}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleTranslateCards}
+              disabled={translating}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer border-0 shadow-sm transition-colors"
+            >
+              <Languages className="w-4 h-4" />
+              <span>{translating ? t.translating : t.translatePageBtn}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {visibleItems.map((item) => {
-          const translatedDesc = translations[item.fullName];
+          const translatedDesc = !showOriginal ? translations[item.fullName] : undefined;
           return (
             <a
               key={item.fullName}
